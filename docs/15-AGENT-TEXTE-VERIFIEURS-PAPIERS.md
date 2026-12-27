@@ -68,10 +68,10 @@ Sources : `01-Agent-OP15-fin-et-reprise.md`, `04-Qualite-reecriture-et-traductio
   sinon `executed=false`, raison `precondition absente`, aucune action.
 - `verify` + `verify_ms`: après l'action (exécutée une seule fois), l'observation UI est répétée
   jusqu'à voir le texte attendu ; réponse enrichie `verify`, `verified:true/false`.
-- Testé sur CPH2747 : précondition absente (`NEXUS-ABSENT`) → refus sans action ; clic sur
-  « Ouvre les Paramètres » → action exécutée avec vérification. Ce n'est pas un vérificateur LLM
-  comme V-Droid, mais un contrôle déterministe avant/après qui empêche de rejouer une action
-  sur une cible changée.
+- Testé sur CPH2747 : précondition absente (`NEXUS-ABSENT`) → `executed=false`, raison
+  `precondition absente` ; `tap_desc "Menu"` avec `verify:"Paramètres"` → `executed=true`,
+  `verified=true`. Ce n'est pas un vérificateur LLM comme V-Droid, mais un contrôle déterministe
+  avant/après qui empêche de rejouer une action sur une cible changée.
 
 ## 4. Mémoire long terme (LongMemEval 2410.10813)
 
