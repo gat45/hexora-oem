@@ -558,6 +558,29 @@ object QwenEngineHost {
         return out.toString()
     }
 
+    /** Fichier prive optionnel files/debug_env.properties (diagnostic uniquement, prefixes bornes). */
+    private fun applyDebugEnvFile(context: Context) {
+        try {
+            val f = File(context.filesDir, "debug_env.properties")
+            if (!f.isFile) return
+            f.readLines().forEach { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#") || !line.contains('=')) return@forEach
+                val k = line.substringBefore('=').trim()
+                val v = line.substringAfter('=').trim()
+                if (!Regex("^(GGML_HEXAGON_|LLAMA_MOE_|HEXORA_)[A-Z0-9_]+$").matches(k)) return@forEach
+                try {
+                    android.system.Os.setenv(k, v, true)
+                    Log.i(TAG, "debug env $k=$v")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "debug env $k echec: ${t.message}")
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "debug env file: ${t.message}")
+        }
+    }
+
     private fun load(context: Context, gen: Int) {
         synchronized(lock) {
             if (poisoned) {
@@ -587,6 +610,7 @@ object QwenEngineHost {
         identity = check
         if (cancelled(gen)) return
 
+        applyDebugEnvFile(context)
         var e: com.mobiinfer.demo.LlamaEngine? = null
         var success = false
         // BUG-04 : seul un chargement COMPLET (generation de controle OK) rend un reload ulterieur
