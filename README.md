@@ -95,6 +95,7 @@ node --test
 - `docs/34-AB-SANS-DRAFT-ECHEC-WARMUP.md` — référence draft 10,57 tok/s (48 tokens) ; `HEXORA_NO_DRAFT=1` échoue au warmup (`SocketTimeoutException`) ; état propre restauré.
 - `docs/35-HEXORA-NO-DRAFT-1-DIAGNOSTIC-HX40.md` — logs du mode sans draft : `draft_n_max=0`, `prepare OK`, puis HX40 immédiat epoch 1 (`-1067909120`) et `MoE expert id is out of range`.
 - `docs/36-HX31-TELEMETRIE-MOE-QWEN4.md` — patch hx31 intégré : pendant 48 tokens, `expert_pread_bytes` 68,35 Mo/token logique, `expert_wait_ns` 48,9 ms/token (~54 % du temps), amplification ~1,84× vs stockage.
+- `docs/37-AB-PREFETCH-EXPERT-WAIT.md` — A/B prélecture active vs coupée : lectures experts −36,9 % (69,34→43,72 Mo/token), attente installation −19,5 %, débit +5,7 % (10,87→11,49 tok/s) ; réserve méthodologique cache chaud.
 
 ## Licence / clean-room
 
