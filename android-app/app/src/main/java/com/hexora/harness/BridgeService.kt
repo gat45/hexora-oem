@@ -238,14 +238,19 @@ class BridgeService : Service() {
                     text = "démarrage demandé\n" + QwenEngineHost.status()
                 }
                 method == "POST" && path == "/qwen/stop" -> {
-                    QwenEngineHost.stop()
-                    text = "arrêt demandé"
+                    val waitMs = args.optLong("wait_ms", 0L).coerceIn(0L, 30000L)
+                    text = if (waitMs > 0) QwenEngineHost.stopAndWait(waitMs) else {
+                        QwenEngineHost.stop()
+                        "arrêt demandé"
+                    }
                 }
                 method == "POST" && path == "/qwen/cancel" -> {
                     QwenEngineHost.cancelGeneration()
                     text = "annulation de génération demandée"
                 }
                 method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
+                method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenEngineHost.telemetry() }
+                method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenEngineHost.resetTelemetry()
                 method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
                 method == "POST" && path == "/ui/act" -> text = uiAct(args)
@@ -438,8 +443,10 @@ class BridgeService : Service() {
     // ---------- Mesure complète Qwen4 (TTFT / décodage / jetons / fin) via l'API locale ----------
     private fun qwenComplete(args: JSONObject): String {
         val prompt = requiredString(args, "prompt")
-        val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 512)
+        // Limite inter-moteurs 128 jetons (client Hexora) ; le moteur accepte davantage mais on borne l'essai.
+        val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 128)
         val temperature = args.optDouble("temperature", 0.6).toFloat().coerceIn(0.0f, 2.0f)
+        var conn: java.net.HttpURLConnection? = null
         try {
             val body = JSONObject()
                 .put("model", "qwen4-les-hexagon.gguf")
@@ -449,44 +456,50 @@ class BridgeService : Service() {
                 .put("max_tokens", maxTokens)
                 .put("temperature", temperature)
                 .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-            val conn = java.net.URL("http://127.0.0.1:8080/v1/chat/completions").openConnection() as java.net.HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 5000
-            conn.readTimeout = 180000
-            conn.setRequestProperty("Content-Type", "application/json")
+            val c = java.net.URL("http://127.0.0.1:8080/v1/chat/completions").openConnection() as java.net.HttpURLConnection
+            conn = c
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.connectTimeout = 5000
+            c.readTimeout = 180000
+            c.setRequestProperty("Content-Type", "application/json")
             val t0 = System.nanoTime()
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
+            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
             if (code != 200) {
-                val err = runCatching { conn.errorStream?.bufferedReader()?.use { r -> r.readText().take(300) } ?: "" }.getOrDefault("")
-                conn.disconnect()
+                val err = runCatching { c.errorStream?.bufferedReader()?.use { r -> r.readText().take(300) } ?: "" }.getOrDefault("")
                 return JSONObject().put("ok", false).put("http", code).put("error", err).toString()
             }
             var ttftMs: Long? = null
             var firstNs = 0L
             var lastNs = 0L
+            var contentEvents = 0
+            var sawDone = false
             val sb = StringBuilder()
             var usage: JSONObject? = null
-            var finish = ""
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
+            var finish: String? = null
+            c.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
                 while (true) {
                     val line = br.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
-                    if (payload == "[DONE]") break
+                    if (payload == "[DONE]") { sawDone = true; break }
                     val d = try { JSONObject(payload) } catch (_: Exception) { continue }
                     val choices = d.optJSONArray("choices")
                     if (choices != null && choices.length() > 0) {
                         val ch = choices.optJSONObject(0)
                         if (ch != null) {
-                            if (!ch.isNull("finish_reason")) finish = ch.optString("finish_reason")
+                            if (!ch.isNull("finish_reason")) {
+                                val fr = ch.optString("finish_reason")
+                                if (fr.isNotEmpty()) finish = fr
+                            }
                             val delta = ch.optJSONObject("delta")
                             val content = if (delta == null || delta.isNull("content")) "" else delta.optString("content")
                             if (content.isNotEmpty()) {
                                 val now = System.nanoTime()
                                 if (ttftMs == null) { firstNs = now; ttftMs = (now - t0) / 1_000_000L }
                                 lastNs = now
+                                contentEvents++
                                 sb.append(content)
                             }
                         }
@@ -495,20 +508,37 @@ class BridgeService : Service() {
                     if (u != null) usage = u
                 }
             }
-            conn.disconnect()
             val totalMs = (System.nanoTime() - t0) / 1_000_000L
-            val pt = usage?.optInt("prompt_tokens", -1) ?: -1
-            val ct = usage?.optInt("completion_tokens", -1) ?: -1
-            val decodeMs = if (ttftMs != null && lastNs > firstNs) (lastNs - firstNs) / 1_000_000L else 0L
-            val decodeTps = if (decodeMs > 0 && ct > 0) ct * 1000.0 / decodeMs else 0.0
-            val prefillTps = if (ttftMs != null && ttftMs > 0 && pt > 0) pt * 1000.0 / ttftMs else 0.0
-            return JSONObject().put("ok", true).put("text", sb.toString())
-                .put("finish_reason", finish).put("prompt_tokens", pt).put("completion_tokens", ct)
-                .put("ttft_ms", ttftMs ?: JSONObject.NULL).put("decode_ms", decodeMs).put("total_ms", totalMs)
-                .put("prefill_tps", Math.round(prefillTps * 100) / 100.0)
-                .put("decode_tps", Math.round(decodeTps * 100) / 100.0).toString()
+            if (!sawDone) {
+                return JSONObject().put("ok", false).put("error", "flux tronque sans marqueur [DONE]")
+                    .put("text", sb.toString()).put("finish_reason", finish ?: JSONObject.NULL)
+                    .put("content_events", contentEvents).put("total_ms", totalMs).toString()
+            }
+            val pt: Int? = usage?.optInt("prompt_tokens", -1)?.takeIf { it >= 0 }
+            val ct: Int? = usage?.optInt("completion_tokens", -1)?.takeIf { it >= 0 }
+            // Correction du biais : N jetons visibles sur un événement chacun donnent N-1 intervalles.
+            val decodeMs: Long? = if (ttftMs != null && contentEvents >= 2 && lastNs > firstNs)
+                (lastNs - firstNs) / 1_000_000L else null
+            val decodeTps: Double? = if (decodeMs != null && decodeMs > 0)
+                (contentEvents - 1) * 1000.0 / decodeMs else null
+            val prefillTps: Double? = if (ttftMs != null && ttftMs > 0 && pt != null)
+                pt * 1000.0 / ttftMs else null
+            val o = JSONObject().put("ok", true).put("text", sb.toString())
+                .put("finish_reason", finish ?: JSONObject.NULL)
+                .put("prompt_tokens", pt ?: JSONObject.NULL).put("completion_tokens", ct ?: JSONObject.NULL)
+                .put("content_events", contentEvents)
+                .put("ttft_ms", ttftMs ?: JSONObject.NULL)
+                .put("decode_ms", decodeMs ?: JSONObject.NULL)
+                .put("total_ms", totalMs)
+                .put("prefill_tps", prefillTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
+                .put("decode_tps", decodeTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
+                .put("decode_tps_methode", "intervalles_visibles")
+            runCatching { o.put("natif", JSONObject(QwenEngineHost.telemetry())) }
+            return o.toString()
         } catch (e: Exception) {
             return JSONObject().put("ok", false).put("error", "${e.javaClass.simpleName}: ${e.message}").toString()
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 

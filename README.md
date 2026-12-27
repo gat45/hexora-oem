@@ -18,9 +18,11 @@ son propre processus et sert un backend Node local (API OpenAI-compatible + pont
   256 Kio avec destruction/join, lecture exacte du corps HTTP (400/413/431), publication/fermeture de socket
   synchronisée avec l'arrêt du service.
 - `android-app/app/src/main/java/com/hexora/harness/QwenEngineHost.kt` — cycle de vie du moteur Qwen4 :
-  exécuteur mono-thread sérialisé (start/stop), libération native sur échec/arrêt, validation de l'identité GGUF
-  (architecture, blocs, experts, quantification) et de l'inventaire des 40 couches d'experts, statut « prêt »
-  uniquement après `/v1/status` + génération de contrôle SSE, exposition des compteurs MoE/API.
+  décision et publication des tâches sous le même verrou (ordre FIFO start/stop/cancel), bilan séparé des
+  trois étapes de nettoyage (`stopLocalApi`, `unload`, `shutdown`), arrêt synchrone optionnel, validation
+  stricte GGUF (qwen4exp, 40 blocs, 256 experts top-8) et des experts Q40 (40 fichiers de 452 984 832 octets,
+  offset/stride/tailles par famille), statut « prêt » uniquement après `/v1/status` + génération de contrôle SSE,
+  télémétrie native structurée (`/qwen/telemetry`, compteurs MoE/perf/API).
 - `android-app/app/src/main/java/com/hexora/harness/MainActivity.kt` — WebView plein écran, jeton local transmis
   dans le fragment `#token=…` puis nettoyé de l'URL, sélecteur de fichiers, écran de secours avec validation
   loopback/réseau privé, reprise automatique bornée, demande de permission `POST_NOTIFICATIONS`.
@@ -41,8 +43,9 @@ Les modèles et bibliothèques restent locaux sur l'appareil.
 |---|---|---|
 | GET | `/health` | présence AICore, binaire `su`, autorisation root réelle |
 | GET | `/qwen/status` | état du moteur, identité GGUF/experts, API, compteurs MoE |
-| POST | `/qwen/start` / `/qwen/stop` / `/qwen/cancel` | cycle de vie et annulation de génération |
-| POST | `/qwen/complete` | complétion SSE mesurée (tokens, TTFT, débit, finish_reason) |
+| POST | `/qwen/start` / `/qwen/stop` / `/qwen/cancel` | cycle de vie sérialisé ; `stop` accepte `wait_ms` et renvoie le bilan de nettoyage |
+| POST | `/qwen/complete` | complétion SSE bornée à 128 jetons : `[DONE]` obligatoire, métriques absentes à `null`, `decode_tps` corrigé (N−1 intervalles), télémétrie native jointe |
+| GET | `/qwen/telemetry` | relevé JSON actualisé (MoE, perf native, télémétrie API, troncature contexte) ; `POST /qwen/telemetry/reset` |
 | GET | `/diag/sample` | PSS/RSS, threads, fds, mémoire, thermique, batterie |
 | GET | `/ui/observe` | focus fenêtre + arbre uiautomator JSON |
 | POST | `/ui/act` | `tap`, `tap_text`, `tap_desc`, `tap_id`, `text`, `key` (garde `expectPackage`, une seule action, re-observation) |
@@ -61,4 +64,5 @@ Les modèles et bibliothèques restent locaux sur l'appareil.
 - Effet du boost non relu par PowerManager ; texte traduit OEM non extrait ; backend Node toujours root
   (partage inter-apps / pont global) ; `BridgeService` non découpé en plusieurs classes.
 - Détails des audits et validations : `docs/09-CORRECTIONS-AUDIT.md`, `docs/10-AUDIT-RESIDUEL.md`,
-  `docs/11-AUDIT-CROISE-7DD02B3.md`, `docs/12-COMPLEMENTS-AUDIT.md`.
+  `docs/11-AUDIT-CROISE-7DD02B3.md`, `docs/12-COMPLEMENTS-AUDIT.md`, `docs/13-CORRECTIONS-AUDIT-Q40.md`.
+- Second moteur Q40 (Hexora NPU/GPU/ToRc/JZ/GenieX), oracle CPU déterministe et trace 0→39 non intégrés.

@@ -37,6 +37,11 @@ class LlamaEngine {
     external fun lastErrorNative(): String
     external fun systemInfo(): String
     external fun nativeMoeStats(): String
+    external fun readPerformanceStatsNative(): DoubleArray?
+    external fun resetPerformanceStatsNative()
+    external fun getLocalApiTelemetryJsonNative(): String?
+    external fun resetLocalApiTelemetryNative()
+    external fun wasContextTruncatedNative(): Boolean
 
     // --- API locale OpenAI-compatible (servie par le moteur dans notre process) ---
     external fun startLocalApiWithHostNative(host: String?, port: Int, key: String?): Int

@@ -9,25 +9,27 @@ import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Héberge le moteur d'inférence Qwen4 cloné (MobiInfer) dans le process de notre app.
  *
  * Cycle de vie sérialisé sur un exécuteur dédié (un seul thread natif) :
- * - ensureStarted() planifie le chargement (init, load, mmproj, prepare, API 8080) ;
- * - stop() planifie la libération (cancel, stopLocalApi, unload, shutdown) APRÈS toute tâche en cours ;
+ * - décision d'état ET publication de la tâche sont faites sous le même verrou (ordre FIFO garanti) ;
+ * - stop() planifie la libération (stopLocalApi, unload, shutdown) APRÈS toute tâche en cours ;
  * - en cas d'échec ou d'arrêt demandé pendant le chargement, l'état natif est toujours libéré ;
- * - l'identité GGUF + l'inventaire des experts sont validés avant tout chargement.
+ * - l'identité GGUF + l'inventaire/plages des experts sont validés avant tout chargement.
  */
 object QwenEngineHost {
     private const val TAG = "HexoraQwen"
     private const val MODEL_DIR = "models/qwen4-35b-a3b-q40"
-    // Budget effectif élastique calculé par MobiInfer sur ce 16 Go : (15846-3169) arrondi = 12600 Mo.
     private const val MEMORY_BUDGET_MB = 12600
     private const val CONTEXT_SIZE = 16384
     private const val LOCAL_API_PORT = 8080
     private const val EXPECTED_LAYERS = 40
+    private const val EXPECTED_LAYER_BYTES = 452_984_832L
 
     private val lock = Any()
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -40,8 +42,11 @@ object QwenEngineHost {
     @Volatile private var identity: String = ""
     @Volatile private var started = false
     @Volatile private var stopRequested = false
+    @Volatile private var lastCleanupReport: String = ""
     private var generation = 0
     private var engine: com.mobiinfer.demo.LlamaEngine? = null
+    private var engineGeneration = -1
+    private var cleanupLatch: CountDownLatch? = null
 
     fun status(): String = buildString {
         val head = if (state.startsWith("prêt")) {
@@ -121,29 +126,29 @@ object QwenEngineHost {
     /** Démarre le moteur une seule fois (idempotent), sérialisé avec stop(). */
     fun ensureStarted(context: Context) {
         val app = context.applicationContext
-        val gen: Int
         synchronized(lock) {
             if (started) return
             started = true
             stopRequested = false
             generation += 1
-            gen = generation
+            val gen = generation
             state = "démarrage"
             detail = ""
             identity = ""
             stats = ""
-        }
-        executor.execute {
-            try {
-                Thread.sleep(1500)
-                if (cancelled(gen)) return@execute
-                load(app, gen)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                failStart(gen, "interrompu")
-            } catch (t: Throwable) {
-                failStart(gen, "erreur: ${t.javaClass.simpleName}: ${t.message}")
-                Log.e(TAG, "chargement moteur: ${t.message}", t)
+            // Publication sous le même verrou que la décision : l'ordre de la file suit l'état.
+            executor.execute {
+                try {
+                    Thread.sleep(1500)
+                    if (cancelled(gen)) return@execute
+                    load(app, gen)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    failStart(gen, "interrompu")
+                } catch (t: Throwable) {
+                    failStart(gen, "erreur: ${t.javaClass.simpleName}: ${t.message}")
+                    Log.e(TAG, "chargement moteur: ${t.message}", t)
+                }
             }
         }
     }
@@ -157,44 +162,99 @@ object QwenEngineHost {
         }
     }
 
-    /** Demande l'arrêt ; la libération native s'exécute après la tâche en cours sur le même thread. */
-    fun stop() {
-        val stopGen: Int
-        synchronized(lock) {
-            stopRequested = true
-            generation += 1
-            stopGen = generation
-            started = false
-        }
+    /** Demande l'arrêt ; renvoie le latch de fin de nettoyage (pour stopAndWait). */
+    private fun requestStopLocked(): CountDownLatch {
+        stopRequested = true
+        generation += 1
+        val stopGen = generation
+        started = false
+        state = "arrêt demandé"
+        lastCleanupReport = ""
+        val latch = CountDownLatch(1)
+        cleanupLatch = latch
+        // Publication sous le même verrou que la décision (ordre FIFO avec start/cancel).
         executor.execute {
-            val e = engine
-            engine = null
-            if (e != null) cleanupNative(e)
+            val e: com.mobiinfer.demo.LlamaEngine? = synchronized(lock) {
+                val cur = engine
+                // Ne retirer que le moteur qui n'appartient pas à une génération plus récente.
+                if (cur != null && engineGeneration <= stopGen) {
+                    engine = null
+                    engineGeneration = -1
+                    cur
+                } else null
+            }
+            val report = if (e != null) cleanupNative(e) else "OK (aucun moteur chargé)"
             synchronized(lock) {
-                // Ne pas écraser l'état d'un nouveau démarrage déjà planifié.
-                if (generation == stopGen) {
-                    state = "arrêté"
-                    detail = ""
+                lastCleanupReport = report
+                if (generation == stopGen && cleanupLatch === latch) {
+                    state = if (report.startsWith("OK")) "arrêté" else "nettoyage incomplet"
+                    detail = "nettoyage: $report"
                     stats = ""
                 }
+                latch.countDown()
             }
         }
+        return latch
+    }
+
+    fun stop() {
+        synchronized(lock) { requestStopLocked() }
+    }
+
+    /** Arrêt synchrone optionnel (route /qwen/stop avec wait_ms) : attend et renvoie le bilan des 3 étapes. */
+    fun stopAndWait(timeoutMs: Long): String {
+        val latch = synchronized(lock) { requestStopLocked() }
+        val done = try { latch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt(); false
+        }
+        return if (done) "arrêt terminé : ${lastCleanupReport}" else "arrêt en cours (délai ${timeoutMs} ms dépassé)"
     }
 
     private fun cancelled(gen: Int): Boolean = stopRequested || generation != gen
 
-    private fun cleanupNative(e: com.mobiinfer.demo.LlamaEngine) {
-        try { e.stopLocalApiNative() } catch (_: Throwable) {}
-        try { e.unload() } catch (_: Throwable) {}
-        try { e.shutdown() } catch (_: Throwable) {}
+    private fun cleanupNative(e: com.mobiinfer.demo.LlamaEngine): String {
+        val errors = mutableListOf<String>()
+        try { e.stopLocalApiNative() } catch (t: Throwable) { errors += "stopLocalApi=${t.javaClass.simpleName}:${t.message}" }
+        try { e.unload() } catch (t: Throwable) { errors += "unload=${t.javaClass.simpleName}:${t.message}" }
+        try { e.shutdown() } catch (t: Throwable) { errors += "shutdown=${t.javaClass.simpleName}:${t.message}" }
+        return if (errors.isEmpty()) "OK (stopLocalApi, unload, shutdown)" else "ERREURS: ${errors.joinToString("; ")}"
     }
 
-    /** Annule la génération en cours sans arrêter le moteur (route /qwen/cancel). */
+    /** Annule la génération en cours sans arrêter le moteur ; vérifie la génération à l'exécution. */
     fun cancelGeneration() {
-        val e = synchronized(lock) { engine }
-        if (e != null) executor.execute {
-            try { e.nativeCancelGeneration() } catch (_: Throwable) {}
+        synchronized(lock) {
+            val e = engine ?: return
+            val gen = engineGeneration
+            executor.execute {
+                val stillOwner = synchronized(lock) {
+                    engine === e && engineGeneration == gen && !stopRequested
+                }
+                if (stillOwner) try { e.nativeCancelGeneration() } catch (t: Throwable) { Log.w(TAG, "cancel: ${t.message}") }
+            }
         }
+    }
+
+    /** Relevé structuré actualisé à la demande (sans secret) : stats MoE, perf, télémétrie API. */
+    fun telemetry(): String {
+        val e = synchronized(lock) { engine }
+        val o = JSONObject()
+        o.put("engine_loaded", e != null)
+        o.put("generation", generation)
+        if (e == null) return o.toString()
+        o.put("moe_stats", runCatching { e.nativeMoeStats() }.getOrNull() ?: JSONObject.NULL)
+        o.put("perf_stats", runCatching { e.readPerformanceStatsNative()?.toList() }.getOrNull() ?: JSONObject.NULL)
+        o.put("api_telemetry", runCatching { e.getLocalApiTelemetryJsonNative() }.getOrNull() ?: JSONObject.NULL)
+        o.put("context_truncated", runCatching { e.wasContextTruncatedNative() }.getOrElse { JSONObject.NULL })
+        o.put("low_vmem", runCatching { e.nativeIsLowVmem() }.getOrElse { JSONObject.NULL })
+        return o.toString()
+    }
+
+    fun resetTelemetry(): String {
+        val e = synchronized(lock) { engine } ?: return "moteur non chargé"
+        val errs = mutableListOf<String>()
+        try { e.resetPerformanceStatsNative() } catch (t: Throwable) { errs += "perf:${t.message}" }
+        try { e.resetLocalApiTelemetryNative() } catch (t: Throwable) { errs += "api:${t.message}" }
+        return if (errs.isEmpty()) "compteurs réinitialisés" else "erreurs: ${errs.joinToString("; ")}"
     }
 
     private fun load(context: Context, gen: Int) {
@@ -223,9 +283,11 @@ object QwenEngineHost {
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val eng = com.mobiinfer.demo.LlamaEngine()
             e = eng
-            engine = eng
+            synchronized(lock) {
+                engine = eng
+                engineGeneration = gen
+            }
 
-            // 1) Init backend (HTP/Hexagon v81 + CPU/OpenMP), probe fichier pour le crash-guard.
             state = "init backend"
             val probe = File(context.noBackupFilesDir, "qwen_htp_probe").absolutePath
             eng.init(nativeDir, true, probe)
@@ -237,7 +299,6 @@ object QwenEngineHost {
             detail = "backend=$backend desc=$desc\n${sysInfo.take(1200)}"
             Log.i(TAG, "backend=$backend desc=$desc")
 
-            // 2) Configuration modèle Qwen4 (comme model_prefs.xml du clone : élasticité activée).
             eng.setImageTokenLimitsNative(64, 1024)
             eng.setElasticResizeEnabledNative(true)
             eng.setEnableThinkingNative(false)
@@ -245,7 +306,6 @@ object QwenEngineHost {
             eng.setDmaPaceModeNative(0)
             try { eng.setResidualProjectionNative("", 0.0f) } catch (_: Throwable) {}
 
-            // 3) Chargement du réseau principal + experts HTP tuilés.
             state = "chargement modèle"
             val t0 = System.currentTimeMillis()
             val rc = eng.load(model.absolutePath, experts.absolutePath, MEMORY_BUDGET_MB, CONTEXT_SIZE)
@@ -257,7 +317,6 @@ object QwenEngineHost {
             Log.i(TAG, "load OK en ${System.currentTimeMillis() - t0} ms")
             if (cancelled(gen)) return
 
-            // 3b) Projecteur vision (mmproj Q8) optionnel, avant prepare().
             val mmproj = File(root, "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
             if (mmproj.isFile) {
                 val mrc = try { eng.loadMmproj(mmproj.absolutePath, 4) } catch (_: Throwable) { -1 }
@@ -266,7 +325,6 @@ object QwenEngineHost {
             }
             if (cancelled(gen)) return
 
-            // 4) Préparation (contexte, cache KV, runtime MoE).
             state = "préparation"
             val t1 = System.currentTimeMillis()
             val prc = eng.prepare()
@@ -278,7 +336,6 @@ object QwenEngineHost {
             Log.i(TAG, "prepare OK en ${System.currentTimeMillis() - t1} ms")
             if (cancelled(gen)) return
 
-            // 5) API locale OpenAI-compatible sur loopback 8080 (consommée par notre backend/UI).
             state = "démarrage API locale"
             val port = eng.startLocalApiWithHostNative("127.0.0.1", LOCAL_API_PORT, "")
             if (port > 0 && !cancelled(gen)) {
@@ -289,7 +346,6 @@ object QwenEngineHost {
                 val lowVmem = runCatching { eng.nativeIsLowVmem() }.getOrDefault(false)
                 stats = "api_port=$port api_port_natif=$apiPort api_bind=$bindHost api_cle_interne=$keyConfigured " +
                     "low_vmem=$lowVmem\nstats=$moe"
-                // Vérification réelle : statut + génération de contrôle avant d'annoncer « prêt ».
                 val statusErr = if (port != LOCAL_API_PORT || apiPort != port || bindHost != "127.0.0.1")
                     "incohérence port/hôte (retour=$port natif=$apiPort bind=$bindHost)" else localApiReady(port)
                 if (cancelled(gen)) return
@@ -321,8 +377,11 @@ object QwenEngineHost {
             if (!success) {
                 val cur = e ?: engine
                 if (cur != null) cleanupNative(cur)
-                if (engine === cur) engine = null
                 synchronized(lock) {
+                    if (engine === cur) {
+                        engine = null
+                        engineGeneration = -1
+                    }
                     if (generation == gen) {
                         started = false
                         if (state.startsWith("prêt")) state = "arrêté"
@@ -332,7 +391,7 @@ object QwenEngineHost {
         }
     }
 
-    // ---------- Validation identité GGUF + inventaire experts ----------
+    // ---------- Validation identité GGUF + inventaire/plages experts ----------
 
     private fun validateModel(model: File, experts: File): String {
         if (!model.isFile || model.length() < 1024L * 1024L) {
@@ -340,9 +399,9 @@ object QwenEngineHost {
         }
         if (!experts.isDirectory) return "ERREUR dossier experts absent: ${experts.absolutePath}"
         val missing = (0 until EXPECTED_LAYERS).map { File(experts, "layer_%03d.bin".format(it)) }
-            .filter { !it.isFile || it.length() == 0L }
+            .filter { !it.isFile || it.length() != EXPECTED_LAYER_BYTES }
         if (missing.isNotEmpty()) {
-            return "ERREUR experts incomplets: ${missing.size}/$EXPECTED_LAYERS fichiers absents ou vides"
+            return "ERREUR experts: ${missing.size}/$EXPECTED_LAYERS fichiers absents ou taille != $EXPECTED_LAYER_BYTES"
         }
         val manifest = File(experts, "manifest.json")
         if (!manifest.isFile) return "ERREUR manifest.json des experts absent"
@@ -352,34 +411,56 @@ object QwenEngineHost {
             val arch = mo?.optString("arch").orEmpty()
             val count = mo?.optInt("expert_count", -1) ?: -1
             val used = mo?.optInt("expert_used_count", -1) ?: -1
-            val entries = m.optJSONArray("entries") ?: return "ERREUR manifest experts: entries absent"
-            val layers = mutableSetOf<Int>()
-            val families = mutableMapOf<Int, MutableSet<String>>()
-            for (i in 0 until entries.length()) {
-                val e = entries.getJSONObject(i)
-                val layer = e.optInt("layer", -1)
-                if (layer in 0 until EXPECTED_LAYERS) {
-                    layers.add(layer)
-                    families.getOrPut(layer) { mutableSetOf() }.add(e.optString("tensor_family"))
-                }
-                val rf = e.optString("repacked_file")
-                if (rf.isNotEmpty()) {
-                    val f = File(experts, rf)
-                    if (!f.isFile || f.length() == 0L) return "ERREUR tuile experts absente: $rf"
-                }
-            }
-            if (layers.size != EXPECTED_LAYERS) return "ERREUR manifest experts: ${layers.size}/$EXPECTED_LAYERS couches"
-            val incomplete = (0 until EXPECTED_LAYERS).filter { (families[it]?.size ?: 0) < 3 }
-            if (incomplete.isNotEmpty()) return "ERREUR manifest experts: familles manquantes couches ${incomplete.take(5)}"
             if (arch != "qwen4exp" || count != 256 || used != 8) {
                 return "ERREUR manifest experts inattendu: arch=$arch experts=$count top=$used"
             }
-            "experts=arch:$arch layers=${layers.size} tensors=${entries.length()} experts:$count top:$used fichiers:ok"
+            val entries = m.optJSONArray("entries") ?: return "ERREUR manifest experts: entries absent"
+            val layers = mutableSetOf<Int>()
+            val families = mutableMapOf<Int, MutableSet<String>>()
+            // Disposition layer_major_expert : chaque famille est entrelacée par expert (stride).
+            data class Tile(val fam: String, val off: Long, val len: Long, val stride: Long, val file: String)
+            val tilesByLayer = mutableMapOf<Int, MutableList<Tile>>()
+            for (i in 0 until entries.length()) {
+                val e = entries.getJSONObject(i)
+                val layer = e.optInt("layer", -1)
+                if (layer !in 0 until EXPECTED_LAYERS) return "ERREUR manifest experts: couche invalide $layer"
+                val fam = e.optString("tensor_family")
+                val rf = e.optString("repacked_file")
+                val off = e.optLong("repacked_offset", -1)
+                val len = e.optLong("exact_byte_length", -1)
+                val stride = e.optLong("expert_stride", -1)
+                if (fam.isBlank() || rf.isBlank() || off < 0 || len <= 0 || stride <= 0) return "ERREUR manifest experts: entrée $i incomplète"
+                if (rf != "layer_%03d.bin".format(layer)) return "ERREUR manifest experts: fichier $rf inattendu pour couche $layer"
+                val f = File(experts, rf)
+                if (!f.isFile || f.length() != EXPECTED_LAYER_BYTES) return "ERREUR tuile experts taille: $rf"
+                if (len % count != 0L) return "ERREUR manifest experts: exact_byte_length non divisible par $count"
+                layers.add(layer)
+                families.getOrPut(layer) { mutableSetOf() }.add(fam)
+                tilesByLayer.getOrPut(layer) { mutableListOf() }.add(Tile(fam, off, len, stride, rf))
+            }
+            if (layers.size != EXPECTED_LAYERS) return "ERREUR manifest experts: ${layers.size}/$EXPECTED_LAYERS couches"
+            for (layer in 0 until EXPECTED_LAYERS) {
+                val ts = tilesByLayer[layer]?.sortedBy { it.off } ?: return "ERREUR tuiles couche $layer absentes"
+                if (ts.size != 3 || families[layer]?.size != 3) return "ERREUR familles couche $layer (${ts.size} tuiles)"
+                val stride = ts[0].stride
+                if (ts.any { it.stride != stride }) return "ERREUR stride incohérent couche $layer"
+                if (count.toLong() * stride != EXPECTED_LAYER_BYTES) return "ERREUR experts*stride couche $layer"
+                var expectedOff = 0L
+                for (t in ts) {
+                    if (t.off != expectedOff) return "ERREUR plage couche $layer: offset ${t.off} != $expectedOff"
+                    val familyBytes = t.len / count
+                    if (familyBytes <= 0 || expectedOff + familyBytes > stride) return "ERREUR plage couche $layer: famille hors stride"
+                    expectedOff += familyBytes
+                }
+                if (expectedOff != stride) return "ERREUR plage couche $layer: somme familles $expectedOff != stride $stride"
+            }
+            "experts=arch:$arch layers=${layers.size} tensors=${entries.length()} experts:$count top:$used tailles/plages:ok"
         } catch (e: Exception) {
             "ERREUR lecture manifest experts: ${e.message}"
         }
         if (expertInfo.startsWith("ERREUR")) return expertInfo
-        val gguf = try { parseGgufHeader(model) } catch (e: Exception) { "non lisible (${e.message})" }
+        val gguf = try { parseGgufHeader(model) } catch (e: Exception) { "ERREUR GGUF illisible (${e.message})" }
+        if (gguf.startsWith("ERREUR")) return gguf
         return "modele=${model.name} taille=${model.length()} $gguf\n$expertInfo"
     }
 
@@ -443,18 +524,19 @@ object QwenEngineHost {
         10 -> java.lang.Long.toUnsignedString(readLE(i, 8))
         11 -> readLE(i, 8).toString()
         12 -> java.lang.Double.longBitsToDouble(readLE(i, 8)).toString()
-        else -> null // tableaux ignorés
+        else -> null
     }
 
     private fun parseGgufHeader(file: File): String {
         BufferedInputStream(FileInputStream(file)).use { raw ->
             val magic = ByteArray(4)
             DataInputStream(raw).readFully(magic)
-            if (String(magic, Charsets.US_ASCII) != "GGUF") return "gguf=magic invalide"
+            if (String(magic, Charsets.US_ASCII) != "GGUF") return "ERREUR GGUF: signature invalide"
             val version = readU32(raw)
+            if (version < 2L || version > 3L) return "ERREUR GGUF: version $version non supportee"
             val tensors = readU64(raw)
             val kvCount = readU64(raw)
-            if (kvCount < 0 || kvCount > 100000) return "gguf=v$version tensors=$tensors kv=$kvCount (invalide)"
+            if (tensors <= 0 || kvCount <= 0 || kvCount > 100000) return "ERREUR GGUF: en-tete invalide (tensors=$tensors kv=$kvCount)"
             val wanted = mapOf(
                 "general.architecture" to "arch",
                 "general.name" to "nom",
@@ -477,6 +559,11 @@ object QwenEngineHost {
                 } else {
                     skipGgufValue(raw, type, 0)
                 }
+            }
+            if (found["arch"] != "qwen4exp") return "ERREUR GGUF: architecture ${found["arch"]} != qwen4exp"
+            if (found["block_count"] != "40") return "ERREUR GGUF: block_count ${found["block_count"]} != 40"
+            if (found["expert_count"] != "256" || found["expert_used_count"] != "8") {
+                return "ERREUR GGUF: experts ${found["expert_count"]}/${found["expert_used_count"]} != 256/8"
             }
             val sb = StringBuilder("gguf=v$version tensors=$tensors kv=$kvCount")
             for ((k, v) in found) sb.append(' ').append(k).append('=').append(v.take(80))
