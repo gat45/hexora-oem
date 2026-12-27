@@ -84,11 +84,20 @@ object QwenEngineHost {
         java.security.SecureRandom().nextBytes(bytes)
         val key = bytes.joinToString("") { "%02x".format(it) }
         val f = apiKeyFile(context)
+        // P36/P37 : ecriture atomique et echec propage (pas d'API sans cle privee valide).
+        val tmp = File(f.parentFile, ".${f.name}.${System.nanoTime()}.tmp")
         try {
-            f.writeText(key)
+            tmp.writeText(key)
+            tmp.setReadable(true, true)
+            tmp.setWritable(true, true)
+            if (!tmp.renameTo(f)) throw java.io.IOException("rename ${tmp.name} -> ${f.name} impossible")
             f.setReadable(true, true)
             f.setWritable(true, true)
-        } catch (t: Throwable) { Log.w(TAG, "ecriture cle API locale: ${t.message}") }
+        } catch (t: Throwable) {
+            try { tmp.delete() } catch (_: Throwable) {}
+            Log.e(TAG, "ecriture cle API locale: ${t.javaClass.simpleName}: ${t.message}")
+            throw IllegalStateException("cle API locale Qwen non ecrite: ${t.message}", t)
+        }
         localApiKey = key
         return key
     }
@@ -232,9 +241,10 @@ object QwenEngineHost {
 
     /** Attend que l'API locale ne soit plus occupee (P26) avant de charger le projecteur vision. */
     private fun waitLocalApiIdle(port: Int, timeoutMs: Long, w: VisionLoad): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (w.abandoned || !synchronized(lock) { !poisoned && !stopRequested && engine === w.engine && engineGeneration == w.generation }) {
+        // P39 : horloge monotone pour les delais.
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadlineNs) {
+            if (!synchronized(lock) { !poisoned && !stopRequested && engine === w.engine && engineGeneration == w.generation }) {
                 return false
             }
             try {
@@ -245,8 +255,9 @@ object QwenEngineHost {
                 try {
                     if (c.responseCode == 200) {
                         val o = JSONObject(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                        // P33 : un champ state absent/vide n'est PAS un moteur disponible.
                         val stateStr = o.optString("state", "")
-                        if (stateStr == "idle" || stateStr.isEmpty()) return true
+                        if (stateStr == "idle") return true
                     }
                 } finally { c.disconnect() }
             } catch (_: Exception) { /* reessayer jusqu'au delai */ }
@@ -255,13 +266,49 @@ object QwenEngineHost {
         return false
     }
 
+    /** Appelle la barriere native /v1/internal/vision/prewarm (tache serveur serialisee). */
+    private fun nativePrewarmVision(w: VisionLoad): String {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            val internal = w.engine.localApiInternalTokenNative()
+            if (internal.isNullOrEmpty()) return "echec prewarm vision: token interne absent"
+            val c = java.net.URL("http://127.0.0.1:$LOCAL_API_PORT/v1/internal/vision/prewarm").openConnection() as java.net.HttpURLConnection
+            conn = c
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.connectTimeout = 3000
+            c.readTimeout = 45000
+            c.setRequestProperty("Content-Type", "application/json")
+            c.setRequestProperty("Authorization", "Bearer $internal")
+            c.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code != 200) return "echec prewarm vision HTTP $code ${body.take(160)}"
+            val o = try { JSONObject(body) } catch (_: Exception) { return "echec prewarm vision: reponse non JSON ${body.take(120)}" }
+            val status = o.optString("status", "")
+            val elapsed = o.optLong("elapsed_ms", 0L)
+            return when (status) {
+                "loaded" -> "vision chargee en ${elapsed} ms (rc=0)"
+                "already_loaded" -> "vision deja chargee"
+                else -> {
+                    val reason = o.optString("reason", o.optString("error", status.ifEmpty { "inconnu" }))
+                    "echec prewarm vision: $status ($reason)"
+                }
+            }
+        } catch (t: Throwable) {
+            "echec prewarm vision: ${t.javaClass.simpleName}: ${t.message}"
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
     private fun runVisionLoad(app: Context, w: VisionLoad) {
         var result = "vision non tentee"
         try {
             // P23/P27 : un seul chargement, et uniquement si le proprietaire/generation est toujours valide.
             val before = synchronized(lock) {
                 if (!visionOwnerLocked(w)) {
-                    result = if (w.abandoned) "vision abandonnee (delai)" else "moteur change/arrete avant chargement vision"
+                    result = "moteur change/arrete avant chargement vision"
                     false
                 } else true
             }
@@ -269,18 +316,26 @@ object QwenEngineHost {
                 val mmproj = File(app.filesDir, "$MODEL_DIR/models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
                 if (!mmproj.isFile) {
                     result = "mmproj absent: ${mmproj.absolutePath}"
-                } else if (!waitLocalApiIdle(LOCAL_API_PORT, 5000, w)) {
-                    result = if (w.abandoned) "vision abandonnee (delai)" else "inference en cours: chargement vision reporte"
                 } else {
+                    // Enregistre le chemin mmproj pour le chargement differe serveur (pas encore charge).
+                    val regRc = try { w.engine.loadMmproj(mmproj.absolutePath, 4) }
+                    catch (t: Throwable) { Log.e(TAG, "enregistrement mmproj: ${t.message}", t); -1 }
+                    if (regRc != 0) {
+                        result = "echec enregistrement mmproj rc=$regRc ${runCatching { w.engine.lastErrorNative() }.getOrDefault("")}".trim()
+                    } else if (!waitLocalApiIdle(LOCAL_API_PORT, 5000, w)) {
+                        result = "inference en cours: chargement vision reporte"
+                    } else {
                     val stillOwner = synchronized(lock) { visionOwnerLocked(w) }
                     if (!stillOwner) {
                         result = "moteur change/arrete avant chargement vision"
                     } else {
                         w.started = true
-                        val t0 = System.currentTimeMillis()
-                        val rc = try { w.engine.loadMmproj(mmproj.absolutePath, 4) }
-                        catch (t: Throwable) { Log.e(TAG, "loadMmproj: ${t.message}", t); -1 }
-                        if (rc == 0) {
+                        val t0 = System.nanoTime()
+                        // P32 : utiliser la tache native serialisee du serveur (barriere d'admission)
+                        // plutot qu'un loadMmproj JNI concurrent des requetes HTTP.
+                        val nativeResult = nativePrewarmVision(w)
+                        val okNative = nativeResult.startsWith("vision chargee") || nativeResult == "vision deja chargee"
+                        if (okNative) {
                             val accepted = synchronized(lock) {
                                 if (visionOwnerLocked(w)) {
                                     w.engine.setMinicpmvVersionNative(0)
@@ -289,16 +344,19 @@ object QwenEngineHost {
                                 } else false
                             }
                             if (accepted) {
-                                result = "vision chargee en ${System.currentTimeMillis() - t0} ms (rc=0)"
-                                Log.i(TAG, "loadMmproj rc=0 en ${System.currentTimeMillis() - t0} ms")
+                                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+                                result = if (nativeResult == "vision deja chargee") "vision deja chargee"
+                                else "vision chargee en $elapsedMs ms (rc=0)"
+                                Log.i(TAG, result)
                             } else {
-                                result = "vision chargee mais moteur change/abandonne"
+                                result = "vision chargee mais moteur change/arrete"
                             }
                         } else {
-                            result = "echec loadMmproj rc=$rc ${runCatching { w.engine.lastErrorNative() }.getOrDefault("")}".trim()
+                            result = nativeResult
                             Log.e(TAG, result)
                         }
                     }
+                }
                 }
             }
         } catch (t: Throwable) {
@@ -318,9 +376,13 @@ object QwenEngineHost {
         val w: VisionLoad
         synchronized(lock) {
             if (poisoned) return "empoisonne: chargement vision interdit"
+            if (stopRequested) return "moteur en arret: chargement vision refuse"
             val e = engine ?: return "moteur non charge"
             val gen = engineGeneration
-            if (visionLoadedGeneration == gen && gen >= 0) return "vision deja chargee"
+            // P38 : le chemin rapide verifie explicitement arret/empoisonnement/generation.
+            if (visionLoadedGeneration == gen && gen >= 0 && !stopRequested && !poisoned && engine === e) {
+                return "vision deja chargee"
+            }
             val existing = visionInFlight
             if (existing != null && existing.engine === e && existing.generation == gen) {
                 w = existing
@@ -331,14 +393,12 @@ object QwenEngineHost {
             }
         }
         return try {
-            if (w.done.await(40, TimeUnit.SECONDS)) w.result.get()
-            else {
-                w.abandoned = true
-                "delai chargement vision depasse"
-            }
+            // P34/P35 : un timeout d'un appelant n'abandonne pas la tache partagee ; si elle
+            // termine ensuite, visionLoadedGeneration est mis a jour pour ne pas laisser
+            // une allocation native non declaree.
+            if (w.done.await(40, TimeUnit.SECONDS)) w.result.get() else "delai chargement vision depasse"
         } catch (ie: InterruptedException) {
             Thread.currentThread().interrupt()
-            w.abandoned = true
             "interrompu"
         }
     }
@@ -680,9 +740,19 @@ object QwenEngineHost {
             Log.i(TAG, "load OK en ${System.currentTimeMillis() - t0} ms")
             if (cancelled(gen)) return
 
-            // Projecteur vision charge paresseusement (POST /qwen/vision/ensure) : le charger
-            // a chaque demarrage (~467 Mo) augmente la pression memoire et reduit le cache experts.
+            // Projecteur vision charge paresseusement (POST /qwen/vision/ensure) : on enregistre
+            // seulement le chemin avant prepare() (le runtime MoE le differe), sans charger les
+            // 467 Mo au demarrage.
             synchronized(lock) { visionLoadedGeneration = -1 }
+            val mmproj = File(root, "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
+            if (mmproj.isFile) {
+                val regRc = try { eng.loadMmproj(mmproj.absolutePath, 4) }
+                catch (t: Throwable) { Log.e(TAG, "enregistrement mmproj: ${t.message}", t); -1 }
+                Log.i(TAG, "enregistrement mmproj (differe) rc=$regRc")
+                if (regRc == 0) { try { eng.setMinicpmvVersionNative(0) } catch (_: Throwable) {} }
+            } else {
+                Log.w(TAG, "mmproj absent: ${mmproj.absolutePath}")
+            }
             if (cancelled(gen)) return
 
             state = "préparation"

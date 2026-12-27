@@ -80,6 +80,7 @@ node --test
 - `docs/19-DEBIT-QWEN4-CORRECTIONS.md` — débit Qwen4 : spam HX40 RECOVER coupé, mmproj vision chargé à la demande, seuil draft `HEXORA_DRAFT_P_MIN=0.80`, timeout contrôle 30 s ; mesures 10–11,4 tok/s premier prompt court / 15,45 tok/s soutenu ; expériences sans draft rejetées.
 - `docs/20-GPU-ADRENO-ION-PMIN-CORRECTIONS.md` — audit GPU Adreno (capacités seules), ION/thermique mesurés, sweep `p_min` 3 répétitions (0.90 retenu : 11,36 / 15,87 tok/s, 3/3), corrections 9.md (POISONED, auth API locale 8080, vision concurrente par génération, check HX40), sonde GPU et scripts bench/mémoire.
 - `docs/21-INVESTIGATION-HX40-GPU-BESOINS.md` — expériences d'isolation HX40 (cbc=0, fuse_router=0, graph_cache=1), état GPU/mémoire, besoins concrets pour HX43/processus isolé, backend GPU OpenCL/Vulkan, campagne à froid et oracle.
+- `docs/22-CORRECTIONS-P32-P40-GPU-OPENCL.md` — corrections P32–P40 (barrière vision native prewarm, état idle strict, single-flight sans abandon, clé atomique, horloge monotone, pycache), test OpenCL réel Adreno 840 (device GPUOpenCL détecté, kernels en cours de compilation), ancien bug allocateur FNV/plan périmé.
 
 ## Licence / clean-room
 
