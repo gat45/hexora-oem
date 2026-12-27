@@ -55,6 +55,7 @@ class BridgeService : Service() {
     )
     private val clients = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
     @Volatile private var backendThread: Thread? = null
+    @Volatile private var backendProcess: Process? = null
     private val suLock = Object()
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -122,6 +123,12 @@ class BridgeService : Service() {
     override fun onDestroy() {
         running = false
         try { QwenEngineHost.stop() } catch (_: Throwable) {}
+        try { backendProcess?.destroy() } catch (_: Exception) {}
+        backendProcess = null
+        runCatching {
+            val pid = File(filesDir, "backend/backend.pid").readText().trim().toIntOrNull()
+            if (pid != null && pid > 0) android.system.Os.kill(pid, 15)
+        }
         try { tts?.shutdown() } catch (_: Exception) {}
         listener.close()
         synchronized(clients) {
@@ -251,6 +258,8 @@ class BridgeService : Service() {
                 method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
                 method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenEngineHost.telemetry() }
                 method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenEngineHost.resetTelemetry()
+                method == "POST" && path == "/qwen/route-trace" -> text = QwenEngineHost.setHandoffTrace(applicationContext, requireBool(args, "enable"))
+                method == "GET" && path == "/qwen/route-trace" -> { type = "application/json"; text = QwenEngineHost.handoffTraceSummary(applicationContext) }
                 method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
                 method == "POST" && path == "/ui/act" -> text = uiAct(args)
@@ -1022,46 +1031,100 @@ class BridgeService : Service() {
             if (backendThread?.isAlive == true) return
             val thread = Thread({
                 try {
-                    // Staging temporaire + DATA_DIR persistant (/data/local/tmp/hexora-runtime/data) :
-                    // ne jamais supprimer $R ni ses données (notes, sessions, mémoire, réglages, journaux).
-                    val runtime = java.nio.file.Files.createTempDirectory(
-                        (getExternalFilesDir(null) ?: filesDir).toPath(), "stage-"
-                    ).toFile()
+                    if (!running) return@Thread
+                    // Backend Node non-root : lancé comme enfant de l'app (même uid),
+                    // libnode.so exécuté depuis nativeLibraryDir, données dans filesDir/backend/data.
+                    val runtimeDir = File(filesDir, "backend").apply { mkdirs() }
+                    val harnessDir = File(runtimeDir, "harness")
+                    val nodelibsDir = File(runtimeDir, "nodelibs")
+                    val dataDir = File(runtimeDir, "data").apply { mkdirs() }
+                    copyAssetDir("harness", harnessDir)
+                    val marker = File(nodelibsDir, ".synced_v2")
+                    if (!marker.isFile) {
+                        copyAssetDir("nodelibs", nodelibsDir)
+                        runCatching { marker.writeText("ok") }
+                    }
+                    // Migration unique des donnees de l'ancien runtime root (/data/local/tmp/hexora-runtime/data).
+                    val oldData = File("/data/local/tmp/hexora-runtime/data")
                     try {
-                        copyAssetDir("harness", File(runtime, "harness"))
-                        copyAssetDir("nodelibs", File(runtime, "nodelibs"))
-                        val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
-                        if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
-                        nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
-                        if (!running) return@Thread
-                        val rt = runtime.absolutePath
-                        val modelsDir = File(filesDir, "models").absolutePath
-                        // Copie validée dans $R/.stage AVANT d'arrêter l'ancien backend ; data jamais touché.
-                        val cmd = "R=/data/local/tmp/hexora-runtime; " +
-                            "mkdir -p \$R/data \$R/.stage || exit 1; " +
-                            "rm -rf \$R/.stage/*; " +
-                            "cp -r \"$rt/harness\" \"$rt/nodelibs\" \"$rt/libnode.so\" \$R/.stage/ || exit 1; " +
-                            "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
-                            "sleep 1; " +
-                            "rm -rf \$R/harness \$R/nodelibs; " +
-                            "mv \$R/.stage/harness \$R/harness && mv \$R/.stage/nodelibs \$R/nodelibs && mv \$R/.stage/libnode.so \$R/libnode.so || exit 1; " +
-                            "rmdir \$R/.stage; " +
-                            "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
-                            "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
-                            "echo \"--- redeploiement $(date) ---\" >> \$R/backend.log; " +
-                            "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
-                            "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
-                            "HEXORA_MODELS_DIR='$modelsDir' " +
-                            "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
-                            "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null >> \$R/backend.log 2>&1 & " +
-                            "sleep 2; tail -c 300 \$R/backend.log"
-                        val out = rootExecGlobal(cmd, 30000)
-                        Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
-                    } finally {
-                        if (!runtime.deleteRecursively()) Log.w(TAG, "Nettoyage du staging incomplet")
+                        if (oldData.isDirectory) {
+                            oldData.listFiles()?.forEach { f ->
+                                if (f.isFile) {
+                                    val dst = File(dataDir, f.name)
+                                    if (!dst.exists()) runCatching {
+                                        f.inputStream().use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) { Log.w(TAG, "migration data: ${e.message}") }
+
+                    val nodeBin = File(applicationInfo.nativeLibraryDir, "libnode.so")
+                    val server = File(harnessDir, "backend/src/server.mjs")
+                    if (!nodeBin.exists() || !server.isFile) {
+                        Log.e(TAG, "backend non-root: libnode=${nodeBin.exists()} server=${server.isFile}")
+                        return@Thread
+                    }
+                    // Arret de l'ancien backend root herite (chemin exact), de l'ancien pid non-root, et jeton lisible.
+                    val pidFile = File(runtimeDir, "backend.pid")
+                    val oldPid = runCatching { pidFile.readText().trim().toIntOrNull() }.getOrNull()
+                    runCatching {
+                        rootExec("pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
+                            (if (oldPid != null && oldPid > 0) "kill -9 $oldPid 2>/dev/null; " else "") +
+                            "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token 2>/dev/null; " +
+                            "chmod 600 /data/local/tmp/hexora-bridge.token 2>/dev/null; true", 6000)
+                    }
+                    Thread.sleep(400)
+                    val logFile = File(runtimeDir, "backend.log")
+                    logFile.appendText("--- demarrage non-root ${java.util.Date()} ---\n")
+                    val libPath = applicationInfo.nativeLibraryDir + ":" + nodelibsDir.absolutePath
+                    val launch = File(runtimeDir, "launch.sh")
+                    launch.writeText(buildString {
+                        append("#!/system/bin/sh\n")
+                        append("echo \$\$ > '${pidFile.absolutePath}'\n")
+                        append("exec >> '${logFile.absolutePath}' 2>&1\n")
+                        append("echo \"start uid=\$(id -u) ctx=\$(cat /proc/self/attr/current 2>/dev/null)\"\n")
+                        val srcDir = runCatching { server.parentFile!!.canonicalPath }.getOrDefault(server.parentFile!!.absolutePath)
+                        append("cd '$srcDir' || exit 1\n")
+                        append("export LD_LIBRARY_PATH='$libPath'\n")
+                        append("export OPENSSL_CONF=/dev/null\n")
+                        append("export HEXORA_DEVICE_BRIDGE=1\n")
+                        append("export NATIVE_BRIDGE_URL='http://127.0.0.1:$PORT'\n")
+                        append("export DATA_DIR='${dataDir.absolutePath}'\n")
+                        append("export PORT=4317 HOST=127.0.0.1\n")
+                        append("export HOME='${runtimeDir.absolutePath}' TMPDIR='${runtimeDir.absolutePath}'\n")
+                        append("export HEXORA_MODELS_DIR='${File(filesDir, "models").absolutePath}'\n")
+                        append("export NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken'\n")
+                        append("'${nodeBin.absolutePath}' './server.mjs'\n")
+                        append("echo \"node exit=\$?\"\n")
+                    })
+                    runCatching { launch.setReadable(true, true); launch.setExecutable(true, true) }
+                    // L'app (domaine untrusted_app) ne peut pas execve libnode.so : su passe par magisk,
+                    // puis su -d bascule sur l'uid de l'app (Node n'est plus uid 0). Un seul su (pas de
+                    // su imbriqué), lancé détaché via setsid depuis un shell fils de l'app.
+                    val suPath = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su")
+                        .firstOrNull { File(it).exists() } ?: "su"
+                    val appUid = android.os.Process.myUid()
+                    val cmd = "setsid $suPath -d $appUid -c 'exec /system/bin/sh ${launch.absolutePath}' " +
+                        "< /dev/null >> '${logFile.absolutePath}' 2>&1 & " +
+                        "sleep 1; cat '${pidFile.absolutePath}' 2>/dev/null"
+                    val out = BridgeIO.run(ProcessBuilder("/system/bin/sh", "-c", cmd), 8000)
+                    var ok = false
+                    for (i in 0 until 20) {
+                        if (httpOk("http://127.0.0.1:4317/api/health?token=$authToken")) { ok = true; break }
+                        val alivePid = runCatching { pidFile.readText().trim().toIntOrNull() }.getOrNull()
+                        if (alivePid != null && alivePid > 0 && !File("/proc/$alivePid").exists()) break
+                        Thread.sleep(250)
+                    }
+                    if (ok) {
+                        val pid = runCatching { pidFile.readText().trim() }.getOrDefault("?")
+                        Log.i(TAG, "backend non-root demarre pid=$pid (uid=$appUid) out=${out.trim().take(40)}")
+                    } else {
+                        val tail = runCatching { logFile.readText().takeLast(500).replace('\n', ' ') }.getOrDefault("")
+                        Log.e(TAG, "backend non-root echec: $tail")
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "backend embarque: ${e.message}")
+                    Log.e(TAG, "backend non-root: ${e.message}")
                 }
             }, "hexora-backend-start")
             backendThread = thread

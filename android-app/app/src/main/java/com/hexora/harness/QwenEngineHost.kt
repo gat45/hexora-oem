@@ -45,8 +45,13 @@ object QwenEngineHost {
     @Volatile private var lastCleanupReport: String = ""
     private var generation = 0
     private var engine: com.mobiinfer.demo.LlamaEngine? = null
+    // Singleton natif conservé entre stop/start (comme l'app officielle : unload -> Initialized,
+    // puis load sans rappeler init). Le libérer (shutdown) seulement à la fin du processus.
+    private var cachedEngine: com.mobiinfer.demo.LlamaEngine? = null
+    private var cachedInitDone = false
     private var engineGeneration = -1
     private var cleanupLatch: CountDownLatch? = null
+    @Volatile private var handoffTracePath: String = ""
 
     fun status(): String = buildString {
         val head = if (state.startsWith("prêt")) {
@@ -215,9 +220,10 @@ object QwenEngineHost {
     private fun cleanupNative(e: com.mobiinfer.demo.LlamaEngine): String {
         val errors = mutableListOf<String>()
         try { e.stopLocalApiNative() } catch (t: Throwable) { errors += "stopLocalApi=${t.javaClass.simpleName}:${t.message}" }
+        // Cycle officiel de rechargement : stopLocalApi + unload -> état Initialized ; le backend
+        // et l'instance LlamaEngine sont conservés pour un load ultérieur dans le même processus.
         try { e.unload() } catch (t: Throwable) { errors += "unload=${t.javaClass.simpleName}:${t.message}" }
-        try { e.shutdown() } catch (t: Throwable) { errors += "shutdown=${t.javaClass.simpleName}:${t.message}" }
-        return if (errors.isEmpty()) "OK (stopLocalApi, unload, shutdown)" else "ERREURS: ${errors.joinToString("; ")}"
+        return if (errors.isEmpty()) "OK (stopLocalApi, unload)" else "ERREURS: ${errors.joinToString("; ")}"
     }
 
     /** Annule la génération en cours sans arrêter le moteur ; vérifie la génération à l'exécution. */
@@ -257,11 +263,106 @@ object QwenEngineHost {
         return if (errs.isEmpty()) "compteurs réinitialisés" else "erreurs: ${errs.joinToString("; ")}"
     }
 
+    /** Active la trace de routage MoE (JSONL par couche/expert) pour le prochain chargement. */
+    fun setHandoffTrace(context: Context, enable: Boolean): String {
+        val dir = File(context.filesDir, "trace").apply { mkdirs() }
+        val marker = File(dir, ".enabled")
+        if (enable) marker.writeText("1") else marker.delete()
+        return if (enable)
+            "trace de routage MoE activee : ecrite au dechargement (redemarrer l'app puis arreter le moteur via /qwen/stop pour vider le fichier)"
+        else "trace de routage MoE desactivee (prochain chargement)"
+    }
+
+    private fun configureHandoffTrace(context: Context) {
+        try {
+            val dir = File(context.filesDir, "trace").apply { mkdirs() }
+            if (!File(dir, ".enabled").isFile) return
+            val f = File(dir, "handoff-${System.currentTimeMillis()}.jsonl")
+            if (f.exists()) f.delete()
+            android.system.Os.setenv("LLAMA_MOE_HANDOFF_TRACE", f.absolutePath, true)
+            android.system.Os.setenv("LLAMA_MOE_HANDOFF_TRACE_CAPACITY", "65536", true)
+            handoffTracePath = f.absolutePath
+            Log.i(TAG, "handoff trace active -> ${f.name}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "handoff trace config: ${t.message}")
+        }
+    }
+
+    /** Résumé de la dernière trace de routage MoE : couches 0..39 vues, experts routés, événements. */
+    fun handoffTraceSummary(context: Context): String {
+        val out = JSONObject()
+        try {
+            val dir = File(context.filesDir, "trace")
+            val f = handoffTracePath.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }
+                ?: dir.listFiles()?.filter { it.isFile && it.name.endsWith(".jsonl") }?.maxByOrNull { it.lastModified() }
+            if (f == null || !f.isFile) return out.put("trace_present", false).toString()
+            out.put("trace_present", true).put("file", f.name).put("bytes", f.length())
+            val layers = sortedMapOf<Int, JSONObject>()
+            val eventTotals = JSONObject()
+            var events = 0
+            var layerEvents = 0
+            var expertsTotal = 0
+            var malformed = 0
+            f.bufferedReader(Charsets.UTF_8).use { br ->
+                val first = br.readLine()
+                if (first != null) {
+                    try {
+                        val h = JSONObject(first)
+                        if (h.has("schema")) {
+                            out.put("header", h)
+                        } else malformed++
+                    } catch (_: Exception) { malformed++ }
+                }
+                while (true) {
+                    val line = br.readLine() ?: break
+                    val j = try { JSONObject(line) } catch (_: Exception) { malformed++; continue }
+                    events++
+                    val ev = j.optString("event")
+                    eventTotals.put(ev, eventTotals.optInt(ev) + 1)
+                    val layer = j.optInt("layer", -1)
+                    if (layer in 0 until EXPECTED_LAYERS) {
+                        layerEvents++
+                        val li = layers.getOrPut(layer) {
+                            JSONObject().put("events", 0).put("experts", org.json.JSONArray())
+                        }
+                        li.put("events", li.optInt("events") + 1)
+                        val expert = j.optInt("expert", -1)
+                        if (expert in 0 until 256) {
+                            val arr = li.getJSONArray("experts")
+                            var seen = false
+                            for (k in 0 until arr.length()) if (arr.optInt(k) == expert) { seen = true; break }
+                            if (!seen) { arr.put(expert); expertsTotal++ }
+                        }
+                    }
+                }
+            }
+            val present = layers.keys.toList()
+            val perLayer = JSONObject()
+            for ((l, info) in layers) {
+                val arr = info.getJSONArray("experts")
+                val sorted = (0 until arr.length()).map { arr.getInt(it) }.sorted()
+                perLayer.put(l.toString(), JSONObject().put("events", info.optInt("events"))
+                    .put("experts", org.json.JSONArray(sorted)))
+            }
+            out.put("events", events).put("layer_events", layerEvents).put("malformed", malformed)
+            out.put("event_totals", eventTotals)
+            out.put("layers_seen", org.json.JSONArray(present))
+            out.put("layers_missing", org.json.JSONArray((0 until EXPECTED_LAYERS).filter { it !in layers }))
+            out.put("experts_seen_distinct", expertsTotal)
+            out.put("per_layer", perLayer)
+        } catch (e: Exception) {
+            out.put("error", "${e.javaClass.simpleName}: ${e.message}")
+        }
+        return out.toString()
+    }
+
     private fun load(context: Context, gen: Int) {
         val root = File(context.filesDir, MODEL_DIR)
         val model = File(root, "models/qwen4-les-hexagon.gguf")
         val experts = File(root, "experts-htp-tiled")
-        val cacheDir = File(context.cacheDir, "qwen4").apply { mkdirs() }
+        // Comme l'app officielle : cacheDir racine pour que nativeSetCacheDir en deduise
+        // <parent>/files = filesDir (config trace, q4-ops, etc.).
+        val cacheDir = context.cacheDir.apply { mkdirs() }
         val check = validateModel(model, experts)
         if (check.startsWith("ERREUR")) {
             synchronized(lock) {
@@ -281,23 +382,30 @@ object QwenEngineHost {
         try {
             state = "chargement bibliothèques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
-            val eng = com.mobiinfer.demo.LlamaEngine()
+            val firstInit = cachedEngine == null || !cachedInitDone
+            val eng = cachedEngine ?: com.mobiinfer.demo.LlamaEngine().also { cachedEngine = it }
             e = eng
             synchronized(lock) {
                 engine = eng
                 engineGeneration = gen
             }
 
-            state = "init backend"
-            val probe = File(context.noBackupFilesDir, "qwen_htp_probe").absolutePath
-            eng.init(nativeDir, true, probe)
-            if (cancelled(gen)) return
+            configureHandoffTrace(context)
+            if (firstInit) {
+                state = "init backend"
+                val probe = File(context.noBackupFilesDir, "qwen_htp_probe").absolutePath
+                eng.init(nativeDir, true, probe)
+                cachedInitDone = true
+                if (cancelled(gen)) return
+            } else {
+                state = "réutilisation backend initialisé"
+            }
             try { eng.nativeSetCacheDir(cacheDir.absolutePath) } catch (_: Throwable) {}
             val backend = runCatching { eng.nativeGetActiveBackend() }.getOrDefault("?")
             val desc = runCatching { eng.nativeGetBackendDescription() }.getOrDefault("?")
             val sysInfo = runCatching { eng.systemInfo() }.getOrDefault("")
             detail = "backend=$backend desc=$desc\n${sysInfo.take(1200)}"
-            Log.i(TAG, "backend=$backend desc=$desc")
+            Log.i(TAG, "backend=$backend desc=$desc firstInit=$firstInit")
 
             eng.setImageTokenLimitsNative(64, 1024)
             eng.setElasticResizeEnabledNative(true)
