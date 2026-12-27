@@ -263,14 +263,30 @@ object QwenEngineHost {
         return if (errs.isEmpty()) "compteurs réinitialisés" else "erreurs: ${errs.joinToString("; ")}"
     }
 
-    /** Active la trace de routage MoE (JSONL par couche/expert) pour le prochain chargement. */
-    fun setHandoffTrace(context: Context, enable: Boolean): String {
+    /** Active la trace de routage MoE (JSONL par couche/expert) et/ou la sonde TOP8 (logcat HX40). */
+    fun setHandoffTrace(context: Context, enable: Boolean, top8: Boolean = false): String {
         val dir = File(context.filesDir, "trace").apply { mkdirs() }
         val marker = File(dir, ".enabled")
+        val topMarker = File(dir, ".top8")
         if (enable) marker.writeText("1") else marker.delete()
+        if (enable && top8) topMarker.writeText("1") else if (!enable || !top8) topMarker.delete()
+        if (enable && top8) {
+            return "traces actives : handoff JSONL + sonde HX40 TOP8 (logcat) pour le prochain chargement ; redemarrer l'app puis arreter le moteur via /qwen/stop"
+        }
         return if (enable)
             "trace de routage MoE activee : ecrite au dechargement (redemarrer l'app puis arreter le moteur via /qwen/stop pour vider le fichier)"
         else "trace de routage MoE desactivee (prochain chargement)"
+    }
+
+    private fun configureTop8Trace(context: Context) {
+        try {
+            val dir = File(context.filesDir, "trace").apply { mkdirs() }
+            val enabled = File(dir, ".top8").isFile
+            android.system.Os.setenv("HEXORA_TRACE_TOP8", if (enabled) "1" else "0", true)
+            if (enabled) Log.i(TAG, "HX40 TOP8 active (logcat)")
+        } catch (t: Throwable) {
+            Log.w(TAG, "top8 trace config: ${t.message}")
+        }
     }
 
     private fun configureHandoffTrace(context: Context) {
@@ -391,6 +407,7 @@ object QwenEngineHost {
             }
 
             configureHandoffTrace(context)
+            configureTop8Trace(context)
             if (firstInit) {
                 state = "init backend"
                 val probe = File(context.noBackupFilesDir, "qwen_htp_probe").absolutePath

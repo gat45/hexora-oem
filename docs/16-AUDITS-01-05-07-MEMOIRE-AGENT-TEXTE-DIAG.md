@@ -134,10 +134,11 @@ nouveaux outils visibles via `/api/tools`.
   - `HX40 RECOVER dev=… allow=… action=… fatal=… err=… back=… buf=… evt=… borrow=… quiet=… req=… rsp=… recovery=…`
     dans `ggml-hexagon.cpp` avant le `switch` de récupération ;
   - `tools/check_hx40_capture.py` (vérificateur de capture TOP, codes 0/1/2).
-- Bibliothèques locales reconstruites (`gradlew :app:assembleRelease -PskipImageGen=1`,
+- Bibliothèques locales reconstruites (`buildCMakeRelease` + `ninja llama` pour la sonde TOP8,
   `llvm-strip --strip-unneeded`) et intégrées dans `jniLibs/arm64-v8a` :
-  `libllama.so` 5 284 824 o SHA-256 `59C4F8D1…` ; `libggml-hexagon.so` 1 574 072 o SHA-256
-  `D4532817…` (anciennes sauvegardées dans `E:\temp\opencode\old_mobi_libs_before_hx40_probe`).
+  `libllama.so` 5 285 528 o SHA-256 `75031888…` (avec TOP8) ; `libggml-hexagon.so` 1 574 072 o
+  SHA-256 `D4532817…` (anciennes sauvegardées dans
+  `E:\temp\opencode\old_mobi_libs_before_hx40_probe`).
 
 ## 9. Résultat matériel de la sonde #544 sur CPH2747 (27/12/2026)
 
@@ -160,16 +161,26 @@ HX40 RECOVER dev=HTP0 allow=0 action=0 fatal=0 err=1 back=0 buf=85 evt=0 borrow=
   immédiatement après `read_i32_ids`, il n'y a pas de corruption entre la lecture et le contrôle.
   L'entier ressemble à des bits de pointeur/flottant lus dans un mauvais tampon ou un tenseur non
   réinitialisé ; aucune correction par modulo/saturation n'est appliquée.
-- **Session Hexagon** : avant l'arrêt, la session porte déjà une erreur non fatale (`err=1`) avec
-  backends actifs (`back=2`), donc #544 conserve l'erreur (`action=0`) ; après arrêt, `allow=0`,
-  `back=0` mais `buf=85` : la session n'est pas quiescente, le drainage/recréation n'a pas lieu.
-  La reconnexion réutilise la session dans un état non sain, et le premier routage relu est
-  incohérent.
-- **Suite** : implémenter la sonde TOP8 (`HEXORA_TRACE_TOP8`) avant/après lecture pour distinguer
-  sortie routeur HTP invalide vs mauvais tampon de lecture, et vérifier les références de buffers
-  au moment du reload (ou isoler le moteur dans un processus dédié). Aucun identifiant n'est
-  corrigé silencieusement.
-- Vérificateur `tools/check_hx40_capture.py` ajouté (testé sur sortie d'usage). APK final :
-  SHA-256 `D9E0BF4F4416C8D3D299ED1935F88730DD9C026DD4B45A8F962118AAF462121C`
-  (86 991 091 octets). L'appareil a été remis en état de marche par `force-stop` + relance
-  (processus neuf).
+- **Session Hexagon — correction d'interprétation** : `HTP_STATUS_OK = 1` dans
+  `htp-ops.h` ; `err=1` n'est donc **pas une erreur** mais l'état sain. `HX40 RECOVER` affiche
+  `fatal=0 action=0` (aucune récupération demandée) à l'arrêt comme au redémarrage, avec
+  `req=rsp`. La session Hexagon est saine tout du long ; le défaut n'est donc pas une erreur DSP
+  persistante de session (#544 n'a rien à récupérer ici), mais la valeur relue côté routage /
+  tampon au premier passage après reconstruction du contexte dans le même processus.
+- **Sonde TOP8** : ajout de `HEXORA_TRACE_TOP8=1` dans `llama-context.cpp` (capture
+  `ffn_moe_topk-*` via `kv_stream_eval_cb`), activable par
+  `POST /qwen/route-trace {"enable":false,"top8":true}` (marqueur `.top8`, env relu au chargement)
+  et vérificateur `tools/check_hx40_capture.py`. Test réel après relance : la sonde TOP8 est
+  active (`HX40 TOP8 active (logcat)`), mais **aucune ligne `HX40 TOP` n'est émise** sur ce chemin
+  (tenseur probablement fusionné/consommé côté HTP ou non exposé au callback hôte) ; le mode échoue
+  alors plus tôt avec `llama_decode=-3` / HTTP 500. Conformément à la prudence du doc 07, ce
+  résultat ne prouve pas que les couches ignorent le top-k et le mode TOP8 n'est pas utilisé pour
+  conclure un gain. Marqueurs et traces supprimés, `HEXORA_TRACE_TOP8=0` au chargement suivant.
+- **Suite** : vérifier `scratch_experts`/références de buffers et le cache de graphes au moment du
+  reload, ou isoler le moteur dans un processus dédié. Aucun identifiant n'est corrigé
+  silencieusement.
+- APK final (avec support TOP8 désactivé par défaut) :
+  SHA-256 `6835E240446A3C3BD68D4CC33A2EA9B60BBAE65FAC4FE1DC57C005F10515D0D1`
+  (86 991 522 octets). L'appareil a été remis en état de marche par `force-stop` + relance
+  (processus neuf), Qwen4 prêt, backend non-root actif, outils `mission_checkpoint`/`mission_status`
+  présents dans `/api/tools`.

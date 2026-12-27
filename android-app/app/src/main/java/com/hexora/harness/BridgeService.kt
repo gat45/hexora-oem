@@ -258,7 +258,7 @@ class BridgeService : Service() {
                 method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
                 method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenEngineHost.telemetry() }
                 method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenEngineHost.resetTelemetry()
-                method == "POST" && path == "/qwen/route-trace" -> text = QwenEngineHost.setHandoffTrace(applicationContext, requireBool(args, "enable"))
+                method == "POST" && path == "/qwen/route-trace" -> text = QwenEngineHost.setHandoffTrace(applicationContext, requireBool(args, "enable"), args.optBoolean("top8", false))
                 method == "GET" && path == "/qwen/route-trace" -> { type = "application/json"; text = QwenEngineHost.handoffTraceSummary(applicationContext) }
                 method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
