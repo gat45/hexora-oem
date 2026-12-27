@@ -1,0 +1,193 @@
+package com.hexora.harness
+
+import android.annotation.SuppressLint
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * Enveloppe Android unique « Hexora Harness » : WebView plein ecran sur l'UI du harnais
+ * (backend Node local dans Termux sur 127.0.0.1:4317, ou backend PC via adb reverse / LAN).
+ * Ecran de secours si le serveur n'est pas joignable : saisie de l'URL du backend.
+ */
+class MainActivity : Activity() {
+    private lateinit var web: WebView
+    private lateinit var overlay: LinearLayout
+    private lateinit var urlInput: EditText
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private val fileRequestCode = 1001
+    private var retryCount = 0
+    private var lastUrl = ""
+    private val prefs by lazy { getSharedPreferences("hexora", MODE_PRIVATE) }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.parseColor("#080d17")
+        window.navigationBarColor = Color.parseColor("#080d17")
+
+        val root = FrameLayout(this)
+        web = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#080d17"))
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+                return try {
+                    startActivityForResult(params.createIntent(), fileRequestCode)
+                    true
+                } catch (e: Exception) {
+                    filePathCallback = null
+                    false
+                }
+            }
+        }
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                retryCount = 0
+                overlay.visibility = View.GONE
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame != true) return
+                // Le backend embarque demarre en quelques centaines de ms : on reessaie avant d'afficher l'ecran de secours.
+                if (retryCount < 8) {
+                    retryCount++
+                    web.postDelayed({ if (lastUrl.isNotEmpty()) web.loadUrl(lastUrl) }, 1200)
+                } else {
+                    showOverlay()
+                }
+            }
+        }
+        root.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F2080D17"))
+            setPadding(64, 64, 64, 64)
+            visibility = View.GONE
+        }
+        val title = TextView(this).apply {
+            text = "Hexora Harness"
+            textSize = 24f
+            setTextColor(Color.parseColor("#E9EFFF"))
+            gravity = Gravity.CENTER
+        }
+        val sub = TextView(this).apply {
+            text = "Backend injoignable. Lance-le sur le telephone (Termux : cd hexora-harness/backend && node src/server.mjs), ou saisis l'URL du PC (adb reverse tcp:4317 tcp:4317, ou http://IP_DU_PC:4317)."
+            textSize = 13f
+            setTextColor(Color.parseColor("#93A4C4"))
+            setPadding(0, 28, 0, 12)
+        }
+        urlInput = EditText(this).apply {
+            setText(prefs.getString("url", "http://127.0.0.1:4317"))
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setTextColor(Color.WHITE)
+            hint = "http://127.0.0.1:4317"
+        }
+        val openBtn = Button(this).apply {
+            text = "Ouvrir"
+            setOnClickListener {
+                val base = normalize(urlInput.text.toString())
+                prefs.edit().putString("url", base).apply()
+                this@MainActivity.overlay.visibility = View.GONE
+                web.loadUrl(withLocalToken(base))
+            }
+        }
+        overlay.addView(title)
+        overlay.addView(sub)
+        overlay.addView(urlInput)
+        overlay.addView(openBtn)
+        root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setContentView(root)
+
+        val startBase = normalize(intent?.getStringExtra("url") ?: prefs.getString("url", "http://127.0.0.1:4317") ?: "http://127.0.0.1:4317")
+        val startUrl = withLocalToken(startBase)
+        lastUrl = startUrl
+        try {
+            startForegroundService(Intent(this, BridgeService::class.java))
+        } catch (_: Exception) { /* pont natif optionnel si refus OS */ }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 77) } catch (_: Exception) {}
+        }
+        web.loadUrl(startUrl)
+    }
+
+    private fun normalize(raw: String): String {
+        var u = raw.trim()
+        if (!u.startsWith("http://") && !u.startsWith("https://")) u = "http://$u"
+        return u.trimEnd('/')
+    }
+
+    /** Ajoute le jeton d'installation au backend local (127.0.0.1:4317) uniquement. */
+    private fun withLocalToken(base: String): String {
+        val local = base.startsWith("http://127.0.0.1:4317") || base.startsWith("http://localhost:4317")
+        if (!local) return base
+        val token = BridgeService.getOrCreateToken(this)
+        val sep = if (base.contains('?')) "&" else "?"
+        return "$base${sep}token=$token"
+    }
+
+    private fun showOverlay() {
+        runOnUiThread { overlay.visibility = View.VISIBLE }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == fileRequestCode) {
+            val results = if (resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri } else data.data?.let { arrayOf(it) }
+            } else null
+            filePathCallback?.onReceiveValue(results)
+            filePathCallback = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) {}
+        filePathCallback = null
+        try { web.stopLoading() } catch (_: Exception) {}
+        try { (web.parent as? ViewGroup)?.removeView(web) } catch (_: Exception) {}
+        try { web.destroy() } catch (_: Exception) {}
+        super.onDestroy()
+    }
+}

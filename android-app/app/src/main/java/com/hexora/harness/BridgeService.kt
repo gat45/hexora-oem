@@ -1,0 +1,629 @@
+package com.hexora.harness
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import java.io.BufferedReader
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import com.google.mlkit.genai.prompt.Generation
+import com.google.mlkit.genai.prompt.java.GenerativeModelFutures
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Pont natif de l'app unique Hexora Harness (sans OP15 Toolkit) : petit serveur HTTP loopback
+ * 127.0.0.1:8790 qui expose AICore/Gemini Nano (ML Kit GenAI Prompt) et le root local (su).
+ * Le backend du harnais appelle ces endpoints (/aicore/...), sur PC via adb forward tcp:8790 tcp:8790
+ * ou directement une fois le backend embarque dans l'app.
+ */
+class BridgeService : Service() {
+    private var server: ServerSocket? = null
+    private var running = false
+    private val workers = java.util.concurrent.ThreadPoolExecutor(
+        4, 16, 60L, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue<Runnable>(128)
+    )
+    private val clients = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
+    private val suLock = Object()
+    @Volatile private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private val ttsInitLatch = CountDownLatch(1)
+    private var authToken: String = ""
+
+    companion object {
+        const val PORT = 8790
+        private const val TAG = "HexoraBridge"
+        private const val AUTH_PREFS = "hexora_auth"
+        private const val AUTH_KEY = "device_token"
+
+        /** Jeton secret par installation : exigé par le pont 8790 ET le backend 4317. */
+        fun getOrCreateToken(context: Context): String {
+            val prefs = context.getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE)
+            var t = prefs.getString(AUTH_KEY, null)
+            if (t.isNullOrBlank() || t.length < 32) {
+                t = java.util.UUID.randomUUID().toString().replace("-", "") +
+                    java.util.UUID.randomUUID().toString().replace("-", "")
+                prefs.edit().putString(AUTH_KEY, t).apply()
+            }
+            return t
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        authToken = getOrCreateToken(this)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("bridge", "Pont natif Hexora", NotificationManager.IMPORTANCE_LOW))
+        val notif = Notification.Builder(this, "bridge")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("Hexora Harness")
+            .setContentText("Pont natif actif (AICore / root)")
+            .build()
+        startForeground(2, notif)
+        try {
+            tts = TextToSpeech(applicationContext) { st ->
+                ttsReady = (st == TextToSpeech.SUCCESS)
+                if (ttsReady) {
+                    try { tts?.language = Locale.FRENCH } catch (_: Exception) {}
+                }
+                ttsInitLatch.countDown()
+            }
+        } catch (_: Exception) { ttsInitLatch.countDown() }
+        startServer()
+        ensureBackend()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        running = false
+        try { tts?.shutdown() } catch (_: Exception) {}
+        try { server?.close() } catch (_: Exception) {}
+        synchronized(clients) {
+            for (c in clients) { try { c.close() } catch (_: Exception) {} }
+            clients.clear()
+        }
+        workers.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun startServer() {
+        if (running) return
+        running = true
+        Thread({
+            try {
+                val ss = ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
+                server = ss
+                while (running) {
+                    val client = try { ss.accept() } catch (_: Exception) { break }
+                    try {
+                        clients.add(client)
+                        workers.execute {
+                            try { handle(client) } finally { clients.remove(client) }
+                        }
+                    } catch (_: Exception) {
+                        clients.remove(client)
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "serveur: ${e.message}")
+            }
+        }, "hexora-bridge-accept").start()
+    }
+
+    private fun handle(socket: Socket) {
+        try {
+            socket.soTimeout = 90000
+            val input = BufferedInputStream(socket.getInputStream())
+            val out = socket.getOutputStream()
+            val header = readHeaders(input) ?: return
+            val lines = header.split("\r\n")
+            val first = lines[0].split(" ")
+            if (first.size < 2) return
+            val method = first[0].uppercase()
+            val path = first[1].substringBefore('?')
+            var contentLength = 0
+            var suppliedToken = ""
+            for (i in 1 until lines.size) {
+                val idx = lines[i].indexOf(':')
+                if (idx <= 0) continue
+                val name = lines[i].substring(0, idx).trim()
+                val value = lines[i].substring(idx + 1).trim()
+                if (name.equals("content-length", true)) {
+                    contentLength = value.toIntOrNull() ?: 0
+                } else if (name.equals("x-hexora-token", true)) {
+                    suppliedToken = value
+                }
+            }
+            if (suppliedToken != authToken) {
+                val msg = "token requis".toByteArray(Charsets.UTF_8)
+                out.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.write(msg); out.flush(); return
+            }
+            val bodyBytes = if (contentLength > 0) readN(input, contentLength.coerceAtMost(1_000_000)) else ByteArray(0)
+            val body = String(bodyBytes, Charsets.UTF_8)
+            val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { JSONObject() }
+
+            // Capture ecran PNG brute (miroir /api/screen/frame du backend)
+            if (method == "GET" && path == "/screen/frame") {
+                val png = captureScreen()
+                if (png == null) {
+                    val msg = "capture indisponible".toByteArray(Charsets.UTF_8)
+                    out.write("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(msg); out.flush(); return
+                }
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${png.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.write(png); out.flush(); return
+            }
+
+            var status = "200 OK"
+            var type = "text/plain; charset=utf-8"
+            var text: String
+            when {
+                method == "GET" && path == "/health" -> { type = "application/json"; text = "{\"ok\":true,\"service\":\"hexora-bridge\",\"aicore\":true,\"root\":true}" }
+                method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
+                method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(args.optString("prompt", ""))
+                method == "POST" && path == "/aicore/summarize" -> text = aiCoreGenerate("Résume en français en 3 points maximum le texte suivant. Réponds uniquement par le résumé, sans préambule :\n\n" + args.optString("text", ""))
+                method == "POST" && path == "/aicore/proofread" -> text = aiCoreGenerate("Corrige l'orthographe et la grammaire de ce texte français sans le réécrire ni commenter. Réponds uniquement par le texte corrigé :\n\n" + args.optString("text", ""))
+                method == "POST" && path == "/aicore/rewrite" -> text = aiCoreGenerate("Reformule ce texte français sans changer le sens ni les faits. Réponds uniquement par le texte reformulé :\n\n" + args.optString("text", ""))
+                method == "GET" && path == "/root/status" -> text = rootExec("id; getenforce; (magisk -v 2>/dev/null || true)", 8000)
+                method == "POST" && path == "/root/exec" -> text = rootExec(args.optString("cmd", ""), 20000)
+                method == "POST" && path == "/root/write" -> text = rootWrite(args.optString("path", ""), args.optString("contentBase64", ""))
+                method == "POST" && path == "/oem/speak" -> text = oemSpeak(args.optString("text", ""))
+                method == "GET" && path == "/oem/thermal" -> text = oemThermal()
+                method == "POST" && path == "/oem/vibrate" -> text = oemVibrate(args.optLong("ms", 400))
+                method == "POST" && path == "/oem/notify" -> text = oemNotify(args.optString("title", "Hexora"), args.optString("text", ""))
+                method == "POST" && path == "/oem/open_app" -> text = oemOpenApp(args.optString("package", ""))
+                method == "POST" && path == "/oem/getprop" -> text = oemGetprop(args.optString("key", ""))
+                method == "POST" && path == "/ocr" -> text = ocrImage(args.optString("imageBase64", ""))
+                method == "GET" && path == "/aiunit/status" -> text = aiunitStatus()
+                method == "POST" && path == "/aiunit/translate" -> text = OemTranslate.request(this, args.optString("text", ""))
+                method == "POST" && path == "/oem/listen" -> text = oemListen(args.optLong("timeout_ms", 12000), args.optString("language", "fr-FR"))
+                method == "POST" && path == "/oem/boost" -> text = oemBoost(args.optBoolean("enable", true))
+                method == "POST" && path == "/oem/overlay" -> text = oemOverlay(args.optBoolean("enable", true))
+                (method == "GET" || method == "POST") && path == "/oem/clipboard/get" -> text = oemClipboardGet()
+                method == "POST" && path == "/oem/clipboard/set" -> text = oemClipboardSet(args.optString("text", ""))
+                else -> { status = "404 Not Found"; text = "endpoint inconnu" }
+            }
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val resp = "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+            out.write(resp.toByteArray(Charsets.US_ASCII))
+            out.write(bytes)
+            out.flush()
+        } catch (e: Exception) {
+            Log.e(TAG, "handle: ${e.message}")
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun readHeaders(input: BufferedInputStream): String? {
+        val buf = ByteArrayOutputStream()
+        var state = 0
+        while (buf.size() < 16384) {
+            val b = input.read()
+            if (b < 0) return null
+            buf.write(b)
+            state = when {
+                (state == 0 || state == 2) && b == '\r'.code -> state + 1
+                (state == 1 || state == 3) && b == '\n'.code -> state + 1
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        return buf.toString("UTF-8").trimEnd()
+    }
+
+    private fun readN(input: BufferedInputStream, n: Int): ByteArray {
+        val out = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = input.read(out, off, n - off)
+            if (r < 0) break
+            off += r
+        }
+        return if (off == n) out else out.copyOf(off)
+    }
+
+    // ---------- AICore / Gemini Nano (ML Kit GenAI Prompt 1.0.0-beta2) ----------
+    private fun aiCoreModel(): GenerativeModelFutures =
+        GenerativeModelFutures.from(Generation.getClient())
+
+    private fun aiCoreStatus(): String {
+        return try {
+            val m = aiCoreModel()
+            val start = System.currentTimeMillis()
+            val v = m.checkStatus().get(15, TimeUnit.SECONDS)
+            val elapsed = System.currentTimeMillis() - start
+            val name = when (v) { 0 -> "UNAVAILABLE"; 1 -> "DOWNLOADABLE"; 2 -> "DOWNLOADING"; 3 -> "AVAILABLE"; else -> "INCONNU($v)" }
+            "checkStatus() -> $name ($v), ${elapsed}ms (pont natif Hexora)"
+        } catch (e: Exception) {
+            "Erreur checkStatus() AICore : ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    private fun aiCoreGenerate(prompt: String): String {
+        if (prompt.isBlank()) return "Erreur : prompt vide."
+        return try {
+            val m = aiCoreModel()
+            val status = m.checkStatus().get(15, TimeUnit.SECONDS)
+            if (status != 3) {
+                return "AICore indisponible actuellement (statut $status) — aucun prompt envoyé."
+            }
+            val start = System.currentTimeMillis()
+            val response = m.generateContent(prompt).get(60, TimeUnit.SECONDS)
+            val elapsed = System.currentTimeMillis() - start
+            val candidates = response.candidates
+            val text = if (candidates.isEmpty()) "(aucun candidat)" else candidates[0].text
+            "$text\n\n(${candidates.size} candidat(s), ${elapsed}ms, AICore/Gemini Nano on-device — pont natif Hexora)"
+        } catch (e: Exception) {
+            "Erreur generateContent() AICore : ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    // ---------- OEM / systeme (sans OP15 Toolkit) ----------
+    private fun oemSpeak(text: String): String {
+        if (text.isBlank()) return "texte vide"
+        if (!ttsReady) {
+            try { ttsInitLatch.await(4, TimeUnit.SECONDS) } catch (_: Exception) {}
+        }
+        val engine = tts
+        if (engine == null || !ttsReady) return "TTS indisponible sur cet appareil"
+        return try {
+            val latch = CountDownLatch(1)
+            val id = "hexora_${System.currentTimeMillis()}"
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) { latch.countDown() }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) { latch.countDown() }
+                override fun onError(utteranceId: String?, errorCode: Int) { latch.countDown() }
+            })
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+            val ok = latch.await(20, TimeUnit.SECONDS)
+            if (ok) "Texte lu a voix haute (TTS natif Hexora)." else "Lecture TTS encore en cours (timeout 20 s)."
+        } catch (e: Exception) {
+            "Erreur TTS : ${e.message}"
+        }
+    }
+
+    private fun oemThermal(): String {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm == null) return "PowerManager indisponible"
+        val names = mapOf(
+            PowerManager.THERMAL_STATUS_NONE to "Aucun",
+            PowerManager.THERMAL_STATUS_LIGHT to "Leger",
+            PowerManager.THERMAL_STATUS_MODERATE to "Modere",
+            PowerManager.THERMAL_STATUS_SEVERE to "Severe",
+            PowerManager.THERMAL_STATUS_CRITICAL to "Critique",
+            PowerManager.THERMAL_STATUS_EMERGENCY to "Urgence",
+            PowerManager.THERMAL_STATUS_SHUTDOWN to "Arret imminent",
+        )
+        val status = pm.currentThermalStatus
+        val headroom = try { pm.getThermalHeadroom(10) } catch (_: Exception) { Float.NaN }
+        return "Statut thermique (PowerManager) : $status (${names[status] ?: "inconnu"})\nHeadroom immediat : $headroom"
+    }
+
+    private fun oemVibrate(ms: Long): String {
+        val vib = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION") getSystemService(Vibrator::class.java)
+        }
+        if (vib == null || !vib.hasVibrator()) return "Vibrateur indisponible"
+        val dur = ms.coerceIn(50, 2000)
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) vib.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE))
+            else { @Suppress("DEPRECATION") vib.vibrate(dur) }
+            "Vibration ${dur} ms."
+        } catch (e: Exception) { "Erreur vibration : ${e.message}" }
+    }
+
+    private fun oemNotify(title: String, text: String): String {
+        val nm = getSystemService(NotificationManager::class.java) ?: return "NotificationManager indisponible"
+        nm.createNotificationChannel(NotificationChannel("hexora_alert", "Hexora Harness", NotificationManager.IMPORTANCE_DEFAULT))
+        val n = Notification.Builder(this, "hexora_alert")
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(title.ifBlank { "Hexora Harness" })
+            .setContentText(text)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(1001, n)
+        return "Notification postee : $title"
+    }
+
+    private fun oemOpenApp(pkg: String): String {
+        val clean = pkg.trim()
+        if (clean.isEmpty()) return "package vide"
+        val intent = packageManager.getLaunchIntentForPackage(clean) ?: return "Aucune activite de lancement pour $clean"
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            startActivity(intent)
+            "Application lancee : $clean"
+        } catch (e: Exception) { "Erreur lancement : ${e.message}" }
+    }
+
+    private fun oemGetprop(key: String): String {
+        if (key.isBlank()) return "cle vide"
+        return try {
+            val p = ProcessBuilder("/system/bin/getprop", key).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().use { it.readText() }.trim()
+            p.waitFor(3, TimeUnit.SECONDS)
+            if (out.isEmpty()) "(propriete vide)" else out
+        } catch (e: Exception) { "Erreur getprop : ${e.message}" }
+    }
+
+    private fun oemOverlay(enable: Boolean): String {
+        if (!enable) {
+            stopService(Intent(this, OverlayService::class.java))
+            return "Bouton flottant desactive."
+        }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            try {
+                val i = Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+            } catch (_: Exception) {}
+            return "Permission superposition manquante : autorise Hexora Harness dans l'ecran Parametres qui vient de s'ouvrir, puis relance overlay_toggle."
+        }
+        return try {
+            startForegroundService(Intent(this, OverlayService::class.java))
+            "Bouton flottant actif (orbe Hexora deplacable, clic = ouvrir l'app)."
+        } catch (e: Exception) {
+            "Erreur bouton flottant : ${e.message}"
+        }
+    }
+
+    private fun oemClipboardGet(): String {
+        val cm = getSystemService(ClipboardManager::class.java) ?: return "ClipboardManager indisponible"
+        val clip = cm.primaryClip ?: return "(presse-papiers vide)"
+        val sb = StringBuilder()
+        for (i in 0 until clip.itemCount) {
+            val t = try { clip.getItemAt(i).coerceToText(this)?.toString() ?: "" } catch (_: Exception) { "" }
+            if (t.isNotEmpty()) { if (sb.isNotEmpty()) sb.append('\n'); sb.append(t) }
+        }
+        return if (sb.isEmpty()) "(presse-papiers vide)" else sb.toString()
+    }
+
+    private fun oemClipboardSet(text: String): String {
+        val cm = getSystemService(ClipboardManager::class.java) ?: return "ClipboardManager indisponible"
+        return try {
+            cm.setPrimaryClip(ClipData.newPlainText("Hexora", text))
+            "Presse-papiers mis a jour."
+        } catch (e: Exception) {
+            "Erreur presse-papiers : ${e.message}"
+        }
+    }
+
+    // ---------- STT natif (SpeechRecognizer) + boost performance ----------
+    private fun oemListen(timeoutMs: Long, language: String): String {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return "Permission micro refusee (accorde RECORD_AUDIO a Hexora Harness)"
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return "Reconnaissance vocale indisponible sur cet appareil"
+        val latch = CountDownLatch(1)
+        val result = AtomicReference("")
+        Handler(Looper.getMainLooper()).post {
+            var sr: SpeechRecognizer? = null
+            try {
+                sr = SpeechRecognizer.createSpeechRecognizer(this)
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        if (result.get().isBlank()) result.set("Erreur reconnaissance vocale (code $error)")
+                        latch.countDown()
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        result.set(list?.firstOrNull()?.trim() ?: "")
+                        latch.countDown()
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                sr.startListening(intent)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try { sr?.stopListening(); sr?.destroy() } catch (_: Exception) {}
+                    latch.countDown()
+                }, timeoutMs.coerceIn(2000, 30000))
+            } catch (e: Exception) {
+                result.set("Erreur STT : ${e.message}")
+                latch.countDown()
+            }
+        }
+        latch.await(timeoutMs.coerceIn(2000, 30000) + 2000, TimeUnit.MILLISECONDS)
+        val text = result.get().trim()
+        return if (text.isBlank()) "Aucune parole reconnue (timeout ${timeoutMs} ms)" else text
+    }
+
+    private fun oemBoost(enable: Boolean): String {
+        val flag = if (enable) "true" else "false"
+        val out = rootExec("cmd power set-fixed-performance-mode-enabled $flag 2>&1", 6000)
+        val state = if (enable) "active" else "desactive"
+        return "Mode performance fixe $state (cmd power set-fixed-performance-mode-enabled $flag).${if (out.isNotBlank()) " $out" else ""}"
+    }
+
+    // ---------- AI Unit / traduction OEM (sans OP15 Toolkit) ----------
+    private fun aiunitStatus(): String {
+        return try {
+            val pi = packageManager.getPackageInfo("com.oplus.aiunit", 0)
+            val v = if (android.os.Build.VERSION.SDK_INT >= 28) pi.versionName else pi.versionName
+            val perms = try {
+                packageManager.getPackageInfo("com.oplus.aiunit", android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions?.size ?: 0
+            } catch (_: Exception) { 0 }
+            "com.oplus.aiunit installe (version $v, $perms permissions declarees). " +
+                "Traduction OEM disponible via com.coloros.translate (pont natif Hexora). " +
+                "Appel Binder generique AI Unit non implemente dans le pont natif."
+        } catch (e: Exception) {
+            "com.oplus.aiunit non installe sur cet appareil (${e.message})"
+        }
+    }
+
+    // ---------- OCR on-device (ML Kit Text Recognition, sans OP15) ----------
+    private fun ocrImage(data: String): String {
+        if (data.isBlank()) return "image vide"
+        return try {
+            val b64 = if (data.contains("base64,")) data.substringAfter("base64,") else data
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return "image illisible"
+            val recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS)
+            try {
+                val input = com.google.mlkit.vision.common.InputImage.fromBitmap(bmp, 0)
+                val res = com.google.android.gms.tasks.Tasks.await(recognizer.process(input), 25, TimeUnit.SECONDS)
+                val text = res.text.trim()
+                if (text.isEmpty()) "(aucun texte reconnu)" else text
+            } finally {
+                try { recognizer.close() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            "Erreur OCR : ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    // ---------- root local (su) / fichiers / capture ----------
+    private fun rootWrite(path: String, b64: String): String {
+        if (path.isBlank()) return "chemin vide"
+        val esc = path.replace("'", "'\\''")
+        return rootExec("printf '%s' '$b64' | base64 -d > '$esc' && chmod 644 '$esc' && ls -l '$esc'", 15000)
+    }
+
+    private fun captureScreen(): ByteArray? {
+        return try {
+            val tmp = File(cacheDir, "hexora_cap.png")
+            try { tmp.delete() } catch (_: Exception) {}
+            rootExec("screencap -p ${tmp.absolutePath} && chmod 644 ${tmp.absolutePath}", 8000)
+            if (!tmp.exists()) return null
+            val b = tmp.readBytes()
+            try { tmp.delete() } catch (_: Exception) {}
+            if (b.size > 8) b else null
+        } catch (_: Exception) { null }
+    }
+
+    // ---------- backend embarque (Node) ----------
+    private fun copyAssetDir(assetPath: String, dest: File) {
+        val children = assets.list(assetPath) ?: emptyArray()
+        if (children.isEmpty()) {
+            dest.parentFile?.mkdirs()
+            assets.open(assetPath).use { input -> dest.outputStream().use { out -> input.copyTo(out) } }
+            return
+        }
+        dest.mkdirs()
+        for (c in children) copyAssetDir(if (assetPath.isEmpty()) c else "$assetPath/$c", File(dest, c))
+    }
+
+    private fun httpOk(url: String): Boolean = try {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 800
+        c.readTimeout = 800
+        val ok = c.responseCode == 200
+        c.disconnect()
+        ok
+    } catch (_: Exception) { false }
+
+    private fun ensureBackend() {
+        Thread({
+            try {
+                val extDir = getExternalFilesDir(null) ?: filesDir
+                val runtime = File(extDir, "runtime")
+                try { runtime.deleteRecursively() } catch (_: Exception) {}
+                copyAssetDir("harness", File(runtime, "harness"))
+                copyAssetDir("nodelibs", File(runtime, "nodelibs"))
+                val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
+                if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
+                nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
+                val rt = runtime.absolutePath
+                val cmd = "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
+                    "R=/data/local/tmp/hexora-runtime; " +
+                    "rm -rf \$R; mkdir -p \$R/data; " +
+                    "cp -r \"$rt/.\" \$R/; " +
+                    "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
+                    "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
+                    "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
+                    "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
+                    "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
+                    "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null > \$R/backend.log 2>&1 & " +
+                    "sleep 2; head -c 300 \$R/backend.log"
+                val out = rootExecGlobal(cmd, 30000)
+                Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
+            } catch (e: Exception) {
+                Log.e(TAG, "backend embarque: ${e.message}")
+            }
+        }, "hexora-backend-start").start()
+    }
+
+    // Le namespace de montage de l'app masque /data/user/0 des autres apps (isolation Android).
+    // On démarre le backend (root) dans le namespace global (init, PID 1) via nsenter pour que
+    // Node et ses futurs sous-processus moteur lisent directement les modèles partagés du clone
+    // MobiInfer (/data/user/0/com.mobiinfer.demo.dev/files/models) sans copie de 31 Go.
+    private fun rootExecGlobal(cmd: String, timeoutMs: Long): String {
+        val b64 = android.util.Base64.encodeToString(cmd.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+        val out = rootExec("echo $b64 | base64 -d | nsenter -t 1 -m -- /system/bin/sh", timeoutMs)
+        if (out.contains("nsenter: inaccessible") || out.contains("nsenter: not found") || out.contains("No such file or directory") && out.contains("nsenter")) {
+            Log.w(TAG, "nsenter indisponible, repli su -mm")
+            return rootExec("su -mm -c \"echo $b64 | base64 -d | /system/bin/sh\"", timeoutMs)
+        }
+        return out
+    }
+
+    // ---------- root local (su) ----------
+    private fun rootExec(cmd: String, timeoutMs: Long): String {
+        if (cmd.isBlank()) return "commande vide"
+        synchronized(suLock) {
+            return try {
+                val su = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").firstOrNull { File(it).exists() } ?: "su"
+                val escaped = cmd.replace("'", "'\\''")
+                val p = ProcessBuilder("/system/bin/sh", "-c", "$su -c '$escaped'").redirectErrorStream(true).start()
+                try { p.outputStream.close() } catch (_: Exception) {}
+                val out = ByteArrayOutputStream()
+                val t = Thread { try { p.inputStream.copyTo(out) } catch (_: Exception) {} }.apply { isDaemon = true; start() }
+                val finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) { p.destroyForcibly(); return "timeout (${timeoutMs} ms)" }
+                t.join(500)
+                out.toString("UTF-8").trim()
+            } catch (e: Exception) {
+                "Erreur su : ${e.message}"
+            }
+        }
+    }
+}
