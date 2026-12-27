@@ -93,6 +93,7 @@ node --test
 - `docs/32-UFS-GRID-QWEN4-EXPERTS.md` — grille lecteurs 1..32 et blocs 64 Kio..4 Mio sur experts Qwen4 réels : pic 3307,8 MiB/s (2 lecteurs, 4 Mio), médiane stable 2859,4 (16 lecteurs), 64 Kio faible ; 3,66 GiB/s non atteint.
 - `docs/33-HX28-UFS-QWEN4-EXPERTS-MESURES.md` — banc `hx28.c` fourni sur couche réelle Qwen4 (432 Mio, 256 experts) : 2124–2225 MiB/s (preadv, 4 workers, 1728 Kio), max 2901,4 MiB/s (4 Mio, 16 workers) ; 3,66 GiB/s non atteint.
 - `docs/34-AB-SANS-DRAFT-ECHEC-WARMUP.md` — référence draft 10,57 tok/s (48 tokens) ; `HEXORA_NO_DRAFT=1` échoue au warmup (`SocketTimeoutException`) ; état propre restauré.
+- `docs/35-HEXORA-NO-DRAFT-1-DIAGNOSTIC-HX40.md` — logs du mode sans draft : `draft_n_max=0`, `prepare OK`, puis HX40 immédiat epoch 1 (`-1067909120`) et `MoE expert id is out of range`.
 
 ## Licence / clean-room
 
