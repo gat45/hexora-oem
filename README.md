@@ -86,6 +86,7 @@ node --test
 - `docs/25-TEST-HX40-ALLOCATEUR-ECHEC-EPOCH1.md` — build natif, SHA-256/ABI, test HX40 avec allocateur FNV (mismatch `model.input_embed` → realloc forcé → HX40 dès epoch 1), retour baseline et délai de libération FastRPC/DSP.
 - `docs/26-VALIDATION-ALLOCATEUR-INFERENCE-ECHEC.md` — validation inférence réelle de l'allocateur FNV : faux positifs batch (`input_embed`, `linear_attn_qkv_mixed-0`) puis mismatch `ffn_moe_gate-39` → realloc forcé → HX40 epoch 1 ; nécessité de stabiliser l'identité et d'invalider les caches HTP.
 - `docs/27-ALLOCATEUR-TROIS-MODES-DIAGNOSTIC.md` — corrections FNV01–FNV06, modes `HEXORA_ALLOC_FNV=off|diagnostic|force`, sérialisation `batch_req_seq` (`seq_mtx`), tests réels : `off` prêt, `diagnostic` prêt malgré mismatchs layer 39, `force` → HX40 ; état persistant après échec.
+- `docs/28-UFS-BENCHMARK-HISTORIQUE-REJOUE.md` — rejeu du benchmark UFS historique Hexora (`ufs_bench.c`, O_DIRECT) sur le GGUF Qwen4 réel : 2218–2480,6 MiB/s (4 threads, 4 MiB, 4 GiB lus), pas encore 3180 MiB/s.
 
 ## Licence / clean-room
 
