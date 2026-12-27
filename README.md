@@ -85,6 +85,7 @@ node --test
 - `docs/24-RISQUES-P53-P66-MEMOIRE-JZ.md` — registre P53–P66 (empreinte, fences DSP, cache compilé, IPC, mappings, IOVA, oracle), références JZ/Qualcomm/PR #32144 et campagnes mémoire multi-session ; marqueur `qwen_no_restart` pour les tests HX40.
 - `docs/25-TEST-HX40-ALLOCATEUR-ECHEC-EPOCH1.md` — build natif, SHA-256/ABI, test HX40 avec allocateur FNV (mismatch `model.input_embed` → realloc forcé → HX40 dès epoch 1), retour baseline et délai de libération FastRPC/DSP.
 - `docs/26-VALIDATION-ALLOCATEUR-INFERENCE-ECHEC.md` — validation inférence réelle de l'allocateur FNV : faux positifs batch (`input_embed`, `linear_attn_qkv_mixed-0`) puis mismatch `ffn_moe_gate-39` → realloc forcé → HX40 epoch 1 ; nécessité de stabiliser l'identité et d'invalider les caches HTP.
+- `docs/27-ALLOCATEUR-TROIS-MODES-DIAGNOSTIC.md` — corrections FNV01–FNV06, modes `HEXORA_ALLOC_FNV=off|diagnostic|force`, sérialisation `batch_req_seq` (`seq_mtx`), tests réels : `off` prêt, `diagnostic` prêt malgré mismatchs layer 39, `force` → HX40 ; état persistant après échec.
 
 ## Licence / clean-room
 
