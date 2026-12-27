@@ -136,7 +136,7 @@ nouveaux outils visibles via `/api/tools`.
   - `tools/check_hx40_capture.py` (vérificateur de capture TOP, codes 0/1/2).
 - Bibliothèques locales reconstruites (`buildCMakeRelease` + `ninja llama` pour la sonde TOP8,
   `llvm-strip --strip-unneeded`) et intégrées dans `jniLibs/arm64-v8a` :
-  `libllama.so` 5 285 528 o SHA-256 `75031888…` (avec TOP8) ; `libggml-hexagon.so` 1 574 072 o
+  `libllama.so` 5 286 680 o SHA-256 `A6B674C7…` (TOP8 + HX41 bits, voir doc 18) ; `libggml-hexagon.so` 1 574 072 o
   SHA-256 `D4532817…` (anciennes sauvegardées dans
   `E:\temp\opencode\old_mobi_libs_before_hx40_probe`).
 
@@ -179,8 +179,8 @@ HX40 RECOVER dev=HTP0 allow=0 action=0 fatal=0 err=1 back=0 buf=85 evt=0 borrow=
 - **Suite** : vérifier `scratch_experts`/références de buffers et le cache de graphes au moment du
   reload, ou isoler le moteur dans un processus dédié. Aucun identifiant n'est corrigé
   silencieusement.
-- APK final (avec support TOP8 désactivé par défaut) :
-  SHA-256 `6835E240446A3C3BD68D4CC33A2EA9B60BBAE65FAC4FE1DC57C005F10515D0D1`
-  (86 991 522 octets). L'appareil a été remis en état de marche par `force-stop` + relance
-  (processus neuf), Qwen4 prêt, backend non-root actif, outils `mission_checkpoint`/`mission_status`
-  présents dans `/api/tools`.
+- APK final (TOP8 désactivé par défaut, HX41 + état POISONNED inclus) :
+  SHA-256 `16D9FA32E940705AC80B2839530A2EC9410B854A57C84A8E388F4E2686013302`
+  (86 991 973 octets). Voir doc 18. L'appareil a été remis en état de marche par `force-stop` +
+  relance (processus neuf), Qwen4 prêt, backend non-root actif, outils
+  `mission_checkpoint`/`mission_status` présents dans `/api/tools`.

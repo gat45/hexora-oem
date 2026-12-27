@@ -76,6 +76,7 @@ node --test
 - `docs/15-AGENT-TEXTE-VERIFIEURS-PAPIERS.md` — journal de tâche/idempotence (doc 01, τ-bench), garde-fou texte renforcé (doc 04), pré/post-vérification `/ui/act` (V-Droid), limites LongMemEval.
 - `docs/16-AUDITS-01-05-07-MEMOIRE-AGENT-TEXTE-DIAG.md` — mémoire structurée horodatée/supersession/abstention + preuves + couverture RAG (02/LongMemEval), agent troncature/refus/échéance, réparation texte par segment, AICore/AIUnit JSON et panneau traduction non compté, diagnostic PSS/Node/zram/capteurs (05), provider Hexora Q40 strict, sonde HX40 #544 (id invalide `-1067909120` couche 0 relu après reload, session saine `err=1=HTP_STATUS_OK`, TOP8 sans événement sur ce chemin).
 - `docs/17-RAPPORT-UNIQUE-QWEN4-SNAPDRAGON-HEXORA.md` — lecture du rapport unique v2 (cadre des cibles non mesurées, cycle de vie/scratch/TOP8, checkpoints de mission, limites UFS/zero-copy et Security Scout).
+- `docs/18-NOUVEAU-DOCUMENT8-HX41-POISON.md` — HX41 : `CPU#ffn_moe_topk-0#0` déclaré I32 (type 26) mais contenant 8 float32 négatifs (-3.39 à -2.12) après reload ; état `POISONED` du moteur (interdiction de recharger dans le même processus après échec) ; correction `HTP_STATUS_OK=1`.
 
 ## Licence / clean-room
 

@@ -43,6 +43,8 @@ object QwenEngineHost {
     @Volatile private var started = false
     @Volatile private var stopRequested = false
     @Volatile private var lastCleanupReport: String = ""
+    @Volatile private var poisoned = false
+    @Volatile private var poisonReason: String = ""
     private var generation = 0
     private var engine: com.mobiinfer.demo.LlamaEngine? = null
     // Singleton natif conservé entre stop/start (comme l'app officielle : unload -> Initialized,
@@ -132,6 +134,12 @@ object QwenEngineHost {
     fun ensureStarted(context: Context) {
         val app = context.applicationContext
         synchronized(lock) {
+            if (poisoned) {
+                state = "empoisonne: redemarrage dans ce processus interdit"
+                detail = poisonReason
+                Log.w(TAG, "POISONED: demarrage refuse ($poisonReason) - relancer l'application")
+                return
+            }
             if (started) return
             started = true
             stopRequested = false
@@ -395,6 +403,9 @@ object QwenEngineHost {
 
         var e: com.mobiinfer.demo.LlamaEngine? = null
         var success = false
+        // Un echec apres un chargement deja reussi dans ce processus est un reload chaud rate :
+        // on passe en POISONED (interdiction de recharger, seul un redemarrage du processus repart).
+        val reloadAttempt = cachedEngine != null && cachedInitDone
         try {
             state = "chargement bibliothèques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
@@ -501,7 +512,7 @@ object QwenEngineHost {
         } finally {
             if (!success) {
                 val cur = e ?: engine
-                if (cur != null) cleanupNative(cur)
+                val cleanup = if (cur != null) cleanupNative(cur) else ""
                 synchronized(lock) {
                     if (engine === cur) {
                         engine = null
@@ -510,6 +521,12 @@ object QwenEngineHost {
                     if (generation == gen) {
                         started = false
                         if (state.startsWith("prêt")) state = "arrêté"
+                    }
+                    if (reloadAttempt || cleanup.startsWith("ERREURS")) {
+                        poisoned = true
+                        poisonReason = "reload same-process echoue ($state ; nettoyage=$cleanup) - relancer l'application"
+                        state = "empoisonne: reload same-process echoue (redemarrer l'application)"
+                        Log.e(TAG, "POISONED: $poisonReason")
                     }
                 }
             }
