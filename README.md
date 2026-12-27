@@ -50,7 +50,7 @@ Les modèles et bibliothèques restent locaux sur l'appareil.
 | POST/GET | `/qwen/route-trace` | trace de routage MoE par couche/expert (`LLAMA_MOE_HANDOFF_TRACE`, écrite au déchargement) : activer puis `GET` pour le résumé 0..39 (couches vues, experts, événements, `lost`) |
 | GET | `/diag/sample` | PSS/RSS, threads, fds, mémoire, thermique, batterie |
 | GET | `/ui/observe` | focus fenêtre + arbre uiautomator JSON |
-| POST | `/ui/act` | `tap`, `tap_text`, `tap_desc`, `tap_id`, `text`, `key` (garde `expectPackage`, une seule action, re-observation) |
+| POST | `/ui/act` | `tap`, `tap_text`, `tap_desc`, `tap_id`, `text`, `key` (garde `expectPackage`, précondition `require`, une seule action, re-observation, post-vérification optionnelle `verify` + `verify_ms` → `verified`) |
 | GET/POST | `/screen/frame`, `/ocr` | capture PNG et OCR ML Kit |
 | POST | `/root/exec`, `/root/write` | commande root bornée, écriture atomique (temp + `mv`) |
 | GET/POST | `/aicore/*`, `/aiunit/*`, `/oem/*` | AICore, AI Unit, voix, notification, vibration, thermique, lancement, overlay, presse-papiers |
@@ -81,6 +81,6 @@ Les modèles et bibliothèques restent locaux sur l'appareil.
   (partage inter-apps / pont global) ; `BridgeService` non découpé en plusieurs classes.
 - Détails des audits et validations : `docs/09-CORRECTIONS-AUDIT.md`, `docs/10-AUDIT-RESIDUEL.md`,
   `docs/11-AUDIT-CROISE-7DD02B3.md`, `docs/12-COMPLEMENTS-AUDIT.md`, `docs/13-CORRECTIONS-AUDIT-Q40.md`,
-  `docs/14-SESSION-544-Q40-ROOT-TRACE.md`.
+  `docs/14-SESSION-544-Q40-ROOT-TRACE.md`, `docs/15-AGENT-TEXTE-VERIFIEURS-PAPIERS.md`.
 - Second moteur Q40 (Hexora NPU/GPU/ToRc/JZ/GenieX) non intégré à l'UI ; `qwen4_serve` testé mais lent ;
   oracle CPU déterministe non réalisé.

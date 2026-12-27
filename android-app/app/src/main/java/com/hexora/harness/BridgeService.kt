@@ -407,6 +407,11 @@ class BridgeService : Service() {
             return JSONObject().put("executed", false).put("reason", "paquet attendu absent du focus")
                 .put("beforeFocus", beforeFocus).toString()
         }
+        val require = args.optString("require", "").trim()
+        if (require.isNotEmpty() && !uiContains(before, require)) {
+            return JSONObject().put("executed", false).put("reason", "precondition absente: $require")
+                .put("beforeFocus", beforeFocus).toString()
+        }
         var targetDesc = ""
         val cmd: String
         when (action) {
@@ -442,11 +447,36 @@ class BridgeService : Service() {
         }
         val out = rootExec(cmd, 8000).trim()
         Thread.sleep(600)
-        val after = observeUi()
+        var after = observeUi()
         val executed = !out.startsWith("Erreur") && !out.contains("timeout", ignoreCase = true)
-        return JSONObject().put("executed", executed).put("action", action).put("target", targetDesc)
+        val verifyText = args.optString("verify", "").trim()
+        var verified: Boolean? = null
+        if (verifyText.isNotEmpty()) {
+            val timeout = args.optLong("verify_ms", 2500L).coerceIn(200L, 10000L)
+            val deadline = System.currentTimeMillis() + timeout
+            while (true) {
+                if (uiContains(after, verifyText)) { verified = true; break }
+                if (System.currentTimeMillis() >= deadline) { verified = false; break }
+                Thread.sleep(250)
+                after = observeUi()
+            }
+        }
+        val res = JSONObject().put("executed", executed).put("action", action).put("target", targetDesc)
             .put("out", out.take(200)).put("beforeFocus", beforeFocus)
-            .put("afterFocus", after.optString("focus")).put("afterNodes", after.optInt("nodeCount")).toString()
+            .put("afterFocus", after.optString("focus")).put("afterNodes", after.optInt("nodeCount"))
+        if (verifyText.isNotEmpty()) res.put("verify", verifyText).put("verified", verified ?: false)
+        return res.toString()
+    }
+
+    private fun uiContains(obs: JSONObject, needle: String): Boolean {
+        val nodes = obs.optJSONArray("nodes") ?: return false
+        for (i in 0 until nodes.length()) {
+            val o = nodes.optJSONObject(i) ?: continue
+            if (o.optString("text").contains(needle, ignoreCase = true) ||
+                o.optString("desc").contains(needle, ignoreCase = true) ||
+                o.optString("id").contains(needle, ignoreCase = true)) return true
+        }
+        return false
     }
 
     // ---------- Mesure complète Qwen4 (TTFT / décodage / jetons / fin) via l'API locale ----------
