@@ -92,6 +92,7 @@ node --test
 - `docs/31-OPENCL-MUL_MAT_ID-Q4_0-ADREO-840.md` — OpenCL Adreno 840 : `MUL_MAT_ID` Q4_0/F32 **112/112** (n_mats=8, n_used=1/2/4, décalages d'IDs), test synthétique, pas encore d'inférence GPU.
 - `docs/32-UFS-GRID-QWEN4-EXPERTS.md` — grille lecteurs 1..32 et blocs 64 Kio..4 Mio sur experts Qwen4 réels : pic 3307,8 MiB/s (2 lecteurs, 4 Mio), médiane stable 2859,4 (16 lecteurs), 64 Kio faible ; 3,66 GiB/s non atteint.
 - `docs/33-HX28-UFS-QWEN4-EXPERTS-MESURES.md` — banc `hx28.c` fourni sur couche réelle Qwen4 (432 Mio, 256 experts) : 2124–2225 MiB/s (preadv, 4 workers, 1728 Kio), max 2901,4 MiB/s (4 Mio, 16 workers) ; 3,66 GiB/s non atteint.
+- `docs/34-AB-SANS-DRAFT-ECHEC-WARMUP.md` — référence draft 10,57 tok/s (48 tokens) ; `HEXORA_NO_DRAFT=1` échoue au warmup (`SocketTimeoutException`) ; état propre restauré.
 
 ## Licence / clean-room
 
