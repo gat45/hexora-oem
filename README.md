@@ -82,6 +82,7 @@ node --test
 - `docs/21-INVESTIGATION-HX40-GPU-BESOINS.md` — expériences d'isolation HX40 (cbc=0, fuse_router=0, graph_cache=1), état GPU/mémoire, besoins concrets pour HX43/processus isolé, backend GPU OpenCL/Vulkan, campagne à froid et oracle.
 - `docs/22-CORRECTIONS-P32-P40-GPU-OPENCL.md` — corrections P32–P40 (barrière vision native prewarm, état idle strict, single-flight sans abandon, clé atomique, horloge monotone, pycache), test OpenCL réel Adreno 840 (device GPUOpenCL détecté, kernels en cours de compilation), ancien bug allocateur FNV/plan périmé.
 - `docs/23-GOUVERNEUR-THERMIQUE-PROCESSUS-QWEN-ALLOCATEUR.md` — gouverneur thermique récupéré/corrigé (unités µs, `read_gpu_temp` NA, politique 0..6, outil `tools/thermal_governor.py`), processus moteur isolé `:qwen` (IPC Messenger, kill/restart testés), allocateur GGML FNV-1a/realloc forcé porté depuis `htp-npu-runtime`/`ab-wt`, résultats OpenCL ADD/MUL_MAT.
+- `docs/24-RISQUES-P53-P66-MEMOIRE-JZ.md` — registre P53–P66 (empreinte, fences DSP, cache compilé, IPC, mappings, IOVA, oracle), références JZ/Qualcomm/PR #32144 et campagnes mémoire multi-session ; marqueur `qwen_no_restart` pour les tests HX40.
 
 ## Licence / clean-room
 

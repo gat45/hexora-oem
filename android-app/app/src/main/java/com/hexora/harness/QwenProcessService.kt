@@ -52,13 +52,21 @@ class QwenProcessService : Service() {
             when (msg.what) {
                 QwenIpc.MSG_ENSURE_STARTED -> {
                     if (QwenEngineHost.isPoisoned()) {
-                        // Processus isole : le tuer permet au superviseur de repartir sur un
-                        // moteur natif neuf sans toucher au backend ni a l'UI.
-                        Log.w(tag, "moteur empoisonne -> redemarrage du processus :qwen")
-                        reply = "restart"
-                        handler.postDelayed({
-                            Process.killProcess(Process.myPid())
-                        }, 250)
+                        // Marqueur de test HX40 : desactive le redemarrage automatique pour
+                        // ne pas masquer une corruption native (fichier cree/supprime par hote).
+                        val noRestart = java.io.File(filesDir, "qwen_no_restart").isFile
+                        if (noRestart) {
+                            Log.w(tag, "moteur empoisonne -> redemarrage :qwen DESACTIVE (marqueur)")
+                            reply = "empoisonne: redemarrage :qwen desactive (marqueur qwen_no_restart present)"
+                        } else {
+                            // Processus isole : le tuer permet au superviseur de repartir sur un
+                            // moteur natif neuf sans toucher au backend ni a l'UI.
+                            Log.w(tag, "moteur empoisonne -> redemarrage du processus :qwen")
+                            reply = "restart"
+                            handler.postDelayed({
+                                Process.killProcess(Process.myPid())
+                            }, 250)
+                        }
                     } else {
                         QwenEngineHost.ensureStarted(applicationContext)
                         reply = "ok"
