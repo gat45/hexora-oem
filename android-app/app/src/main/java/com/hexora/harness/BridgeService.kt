@@ -111,7 +111,8 @@ class BridgeService : Service() {
             try { rootAuthorized = rootExec("id -u", 5000).trim() == "0" } catch (_: Exception) { rootAuthorized = false }
         }, "hexora-root-probe").start()
         ensureBackend()
-        try { QwenEngineHost.ensureStarted(applicationContext) } catch (t: Throwable) {
+        // Le moteur vit dans le processus isole :qwen : le demarrage passe par IPC.
+        try { QwenProcessClient.ensureStarted(applicationContext) } catch (t: Throwable) {
             Log.e(TAG, "qwen engine: ${t.message}")
         }
     }
@@ -122,7 +123,7 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         running = false
-        try { QwenEngineHost.stop() } catch (_: Throwable) {}
+        try { QwenProcessClient.stop(applicationContext, 0) } catch (_: Throwable) {}
         try { backendProcess?.destroy() } catch (_: Exception) {}
         backendProcess = null
         runCatching {
@@ -239,28 +240,25 @@ class BridgeService : Service() {
                         .put("rootAuthorized", rootAuthorized ?: JSONObject.NULL)
                     text = o.toString()
                 }
-                method == "GET" && path == "/qwen/status" -> text = QwenEngineHost.status()
-                method == "POST" && path == "/qwen/vision/ensure" -> text = QwenEngineHost.ensureVision(applicationContext)
+                method == "GET" && path == "/qwen/status" -> text = QwenProcessClient.status(applicationContext)
+                method == "POST" && path == "/qwen/vision/ensure" -> text = QwenProcessClient.ensureVision(applicationContext)
                 method == "POST" && path == "/qwen/start" -> {
-                    QwenEngineHost.ensureStarted(applicationContext)
-                    text = "démarrage demandé\n" + QwenEngineHost.status()
+                    QwenProcessClient.ensureStarted(applicationContext)
+                    text = "démarrage demandé\n" + QwenProcessClient.status(applicationContext)
                 }
                 method == "POST" && path == "/qwen/stop" -> {
                     val waitMs = args.optLong("wait_ms", 0L).coerceIn(0L, 30000L)
-                    text = if (waitMs > 0) QwenEngineHost.stopAndWait(waitMs) else {
-                        QwenEngineHost.stop()
-                        "arrêt demandé"
-                    }
+                    text = QwenProcessClient.stop(applicationContext, waitMs)
                 }
                 method == "POST" && path == "/qwen/cancel" -> {
-                    QwenEngineHost.cancelGeneration()
+                    QwenProcessClient.cancelGeneration(applicationContext)
                     text = "annulation de génération demandée"
                 }
                 method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
-                method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenEngineHost.telemetry() }
-                method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenEngineHost.resetTelemetry()
-                method == "POST" && path == "/qwen/route-trace" -> text = QwenEngineHost.setHandoffTrace(applicationContext, requireBool(args, "enable"), args.optBoolean("top8", false))
-                method == "GET" && path == "/qwen/route-trace" -> { type = "application/json"; text = QwenEngineHost.handoffTraceSummary(applicationContext) }
+                method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenProcessClient.telemetry(applicationContext) }
+                method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenProcessClient.resetTelemetry(applicationContext)
+                method == "POST" && path == "/qwen/route-trace" -> text = QwenProcessClient.setHandoffTrace(applicationContext, requireBool(args, "enable"), args.optBoolean("top8", false))
+                method == "GET" && path == "/qwen/route-trace" -> { type = "application/json"; text = QwenProcessClient.handoffTraceSummary(applicationContext) }
                 method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
                 method == "POST" && path == "/ui/act" -> text = uiAct(args)
@@ -504,7 +502,7 @@ class BridgeService : Service() {
             c.connectTimeout = 5000
             c.readTimeout = 180000
             c.setRequestProperty("Content-Type", "application/json")
-            val qwenKey = QwenEngineHost.currentLocalApiKey()
+            val qwenKey = QwenProcessClient.currentLocalApiKey(applicationContext)
             if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
             val t0 = System.nanoTime()
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -576,7 +574,7 @@ class BridgeService : Service() {
                 .put("prefill_tps", prefillTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps", decodeTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps_methode", "intervalles_visibles")
-            runCatching { o.put("natif", JSONObject(QwenEngineHost.telemetry())) }
+            runCatching { o.put("natif", JSONObject(QwenProcessClient.telemetry(applicationContext))) }
             return o.toString()
         } catch (e: Exception) {
             return JSONObject().put("ok", false).put("error", "${e.javaClass.simpleName}: ${e.message}").toString()

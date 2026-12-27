@@ -74,6 +74,9 @@ object QwenEngineHost {
     /** Cle API locale Qwen (par processus, partagee avec le backend via fichier prive). */
     fun currentLocalApiKey(): String = localApiKey
 
+    /** Vrai si le moteur natif de ce processus est empoisonne (HX40) et doit etre recree. */
+    fun isPoisoned(): Boolean = poisoned
+
     private fun apiKeyFile(context: Context): File =
         File(File(context.filesDir, "backend").apply { mkdirs() }, "qwen_api.key")
 
