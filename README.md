@@ -90,6 +90,7 @@ node --test
 - `docs/29-UFS-QWEN4-EXPERTS-4-8-16-LECTEURS.md` — lectures réelles des experts Qwen4 (`layer_000.bin`) à 4/8/16 lecteurs, blocs 4 MiB, O_DIRECT : médianes 2763,5 / 2481,1 / 2765,1 MiB/s, pics jusqu'à 3009,8 MiB/s ; 3,66 GiB/s non atteint.
 - `docs/30-MESURE-IO-REEL-PAR-TOKEN-QWEN4.md` — mesure `/proc/<pid>/io` pendant 48 tokens réels : 116,3 Mo/token `rchar`, 125,6 Mo/token `read_bytes`, 156 lectures/token, 1 717 défauts experts (~2,0× les poids utiles).
 - `docs/31-OPENCL-MUL_MAT_ID-Q4_0-ADREO-840.md` — OpenCL Adreno 840 : `MUL_MAT_ID` Q4_0/F32 **112/112** (n_mats=8, n_used=1/2/4, décalages d'IDs), test synthétique, pas encore d'inférence GPU.
+- `docs/32-UFS-GRID-QWEN4-EXPERTS.md` — grille lecteurs 1..32 et blocs 64 Kio..4 Mio sur experts Qwen4 réels : pic 3307,8 MiB/s (2 lecteurs, 4 Mio), médiane stable 2859,4 (16 lecteurs), 64 Kio faible ; 3,66 GiB/s non atteint.
 
 ## Licence / clean-room
 
