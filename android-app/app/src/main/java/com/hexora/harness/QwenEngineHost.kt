@@ -12,6 +12,7 @@ import java.io.InputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Héberge le moteur d'inférence Qwen4 cloné (MobiInfer) dans le process de notre app.
@@ -54,6 +55,7 @@ object QwenEngineHost {
     private var engineGeneration = -1
     private var cleanupLatch: CountDownLatch? = null
     @Volatile private var handoffTracePath: String = ""
+    @Volatile private var visionLoaded = false
 
     fun status(): String = buildString {
         val head = if (state.startsWith("prêt")) {
@@ -98,7 +100,7 @@ object QwenEngineHost {
             c.requestMethod = "POST"
             c.doOutput = true
             c.connectTimeout = 3000
-            c.readTimeout = 15000
+            c.readTimeout = 30000
             c.setRequestProperty("Content-Type", "application/json")
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
@@ -175,6 +177,54 @@ object QwenEngineHost {
         }
     }
 
+    /** Charge le projecteur vision a la demande (avant une requete image), sur l'executeur unique. */
+    fun ensureVision(context: Context): String {
+        val app = context.applicationContext
+        if (visionLoaded) return "vision deja chargee"
+        val done = CountDownLatch(1)
+        val result = AtomicReference("vision non tentee")
+        synchronized(lock) {
+            val e = engine
+            if (e == null) return "moteur non charge"
+            val gen = engineGeneration
+            executor.execute {
+                try {
+                    val stillOwner = synchronized(lock) { engine === e && engineGeneration == gen }
+                    if (!stillOwner) {
+                        result.set("moteur change avant chargement vision")
+                    } else {
+                        val mmproj = File(app.filesDir, "$MODEL_DIR/models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
+                        if (!mmproj.isFile) {
+                            result.set("mmproj absent: ${mmproj.absolutePath}")
+                        } else {
+                            val t0 = System.currentTimeMillis()
+                            val rc = try { e.loadMmproj(mmproj.absolutePath, 4) } catch (t: Throwable) { Log.e(TAG, "loadMmproj: ${t.message}", t); -1 }
+                            if (rc == 0) {
+                                e.setMinicpmvVersionNative(0)
+                                visionLoaded = true
+                                result.set("vision chargee en ${System.currentTimeMillis() - t0} ms (rc=0)")
+                                Log.i(TAG, "loadMmproj rc=0 en ${System.currentTimeMillis() - t0} ms")
+                            } else {
+                                result.set("echec loadMmproj rc=$rc ${runCatching { e.lastErrorNative() }.getOrDefault("")}".trim())
+                                Log.e(TAG, result.get())
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    result.set("erreur vision: ${t.javaClass.simpleName}: ${t.message}")
+                } finally {
+                    done.countDown()
+                }
+            }
+        }
+        return try {
+            if (done.await(40, TimeUnit.SECONDS)) result.get() else "delai chargement vision depasse"
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            "interrompu"
+        }
+    }
+
     /** Demande l'arrêt ; renvoie le latch de fin de nettoyage (pour stopAndWait). */
     private fun requestStopLocked(): CountDownLatch {
         stopRequested = true
@@ -227,6 +277,7 @@ object QwenEngineHost {
 
     private fun cleanupNative(e: com.mobiinfer.demo.LlamaEngine): String {
         val errors = mutableListOf<String>()
+        visionLoaded = false
         try { e.stopLocalApiNative() } catch (t: Throwable) { errors += "stopLocalApi=${t.javaClass.simpleName}:${t.message}" }
         // Cycle officiel de rechargement : stopLocalApi + unload -> état Initialized ; le backend
         // et l'instance LlamaEngine sont conservés pour un load ultérieur dans le même processus.
@@ -443,6 +494,16 @@ object QwenEngineHost {
             try { eng.setResidualProjectionNative("", 0.0f) } catch (_: Throwable) {}
 
             state = "chargement modèle"
+            // HEXORA_NO_DRAFT=1 permet de desactiver le draft/speculatif (experimental ;
+            // le chemin sans draft du runtime peut bloquer le prefill, donc desactive par defaut).
+            val noDraft = System.getenv("HEXORA_NO_DRAFT") ?: "0"
+            // Seuil de confiance du draft DFlash2 : 0.80 filtre les propositions peu fiables
+            // et ameliore le debit utile (~15-16 tok/s au lieu de 10-13 avec le seuil 0).
+            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN") ?: "0.80"
+            try {
+                android.system.Os.setenv("HEXORA_NO_DRAFT", noDraft, true)
+                android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true)
+            } catch (_: Throwable) {}
             val t0 = System.currentTimeMillis()
             val rc = eng.load(model.absolutePath, experts.absolutePath, MEMORY_BUDGET_MB, CONTEXT_SIZE)
             if (rc != 0) {
@@ -453,12 +514,9 @@ object QwenEngineHost {
             Log.i(TAG, "load OK en ${System.currentTimeMillis() - t0} ms")
             if (cancelled(gen)) return
 
-            val mmproj = File(root, "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
-            if (mmproj.isFile) {
-                val mrc = try { eng.loadMmproj(mmproj.absolutePath, 4) } catch (_: Throwable) { -1 }
-                Log.i(TAG, "loadMmproj rc=$mrc")
-                eng.setMinicpmvVersionNative(0)
-            }
+            // Projecteur vision charge paresseusement (POST /qwen/vision/ensure) : le charger
+            // a chaque demarrage (~467 Mo) augmente la pression memoire et reduit le cache experts.
+            visionLoaded = false
             if (cancelled(gen)) return
 
             state = "préparation"

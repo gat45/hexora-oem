@@ -240,6 +240,7 @@ class BridgeService : Service() {
                     text = o.toString()
                 }
                 method == "GET" && path == "/qwen/status" -> text = QwenEngineHost.status()
+                method == "POST" && path == "/qwen/vision/ensure" -> text = QwenEngineHost.ensureVision(applicationContext)
                 method == "POST" && path == "/qwen/start" -> {
                     QwenEngineHost.ensureStarted(applicationContext)
                     text = "démarrage demandé\n" + QwenEngineHost.status()
