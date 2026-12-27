@@ -263,7 +263,8 @@ class BridgeService : Service() {
                 method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
                 method == "POST" && path == "/ui/act" -> text = uiAct(args)
-                method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
+                method == "GET" && path == "/aicore/status" -> { type = "application/json"; text = aiCoreStatus() }
+                method == "GET" && path == "/aicore/trials" -> { type = "application/json"; text = aiCoreTrials() }
                 method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(requiredString(args, "prompt"))
                 method == "POST" && path == "/aicore/summarize" -> text = aiCoreGenerate("Résume en français en 3 points maximum le texte suivant. Réponds uniquement par le résumé, sans préambule :\n\n" + requiredString(args, "text"))
                 method == "POST" && path == "/aicore/proofread" -> text = aiCoreGenerate("Corrige l'orthographe et la grammaire de ce texte français sans le réécrire ni commenter. Réponds uniquement par le texte corrigé :\n\n" + requiredString(args, "text"))
@@ -607,41 +608,116 @@ class BridgeService : Service() {
     private fun aiCoreModel(): GenerativeModelFutures =
         GenerativeModelFutures.from(Generation.getClient())
 
+    private fun pkgVersion(pkg: String): String? = try {
+        packageManager.getPackageInfo(pkg, 0).versionName
+    } catch (_: Exception) { null }
+
+    private fun appImportance(): Int = try {
+        val am = getSystemService(android.app.ActivityManager::class.java)
+        am?.runningAppProcesses?.firstOrNull { it.pid == android.os.Process.myPid() }?.importance ?: 1000
+    } catch (_: Exception) { -1 }
+
+    private fun aiCoreMeta(o: JSONObject) {
+        o.put("provider", "aicore-mlkit")
+        o.put("schema", 1)
+        o.put("time_ms", System.currentTimeMillis())
+        o.put("android", android.os.Build.VERSION.RELEASE)
+        o.put("sdk", android.os.Build.VERSION.SDK_INT)
+        o.put("aicorePackage", pkgVersion("com.google.android.aicore") ?: JSONObject.NULL)
+        o.put("mlkit", "genai-prompt:1.0.0-beta2")
+        o.put("client", "GenerativeModelFutures")
+        o.put("activityImportance", appImportance())
+        o.put("activityVisible", appImportance() <= 200)
+    }
+
+    /** Journal local borne (50 essais) : metadonnees et resultat, jamais le prompt. */
+    private fun recordAiCoreTrial(o: JSONObject) {
+        try {
+            val f = File(filesDir, "aicore_trials.jsonl")
+            f.appendText(o.toString() + "\n")
+            if (f.length() > 32768) {
+                val tail = f.readLines().takeLast(50)
+                f.writeText(tail.joinToString("\n") + "\n")
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun aiCoreTrials(): String {
+        val arr = JSONArray()
+        try {
+            val f = File(filesDir, "aicore_trials.jsonl")
+            if (f.exists()) {
+                f.readLines().takeLast(50).forEach { line ->
+                    try { arr.put(JSONObject(line)) } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+        return arr.toString()
+    }
+
     private fun aiCoreStatus(): String {
+        val o = JSONObject().apply { aiCoreMeta(this) }
         return try {
             val m = aiCoreModel()
             val start = System.currentTimeMillis()
             val v = m.checkStatus().get(15, TimeUnit.SECONDS)
             val elapsed = System.currentTimeMillis() - start
-            val name = when (v) { 0 -> "UNAVAILABLE"; 1 -> "DOWNLOADABLE"; 2 -> "DOWNLOADING"; 3 -> "AVAILABLE"; else -> "INCONNU($v)" }
-            "checkStatus() -> $name ($v), ${elapsed}ms (pont natif Hexora)"
+            val name = when (v) { 0 -> "UNAVAILABLE"; 1 -> "DOWNLOADABLE"; 2 -> "DOWNLOADING"; 3 -> "AVAILABLE"; else -> "UNKNOWN" }
+            o.put("state", name).put("code", v).put("durationMs", elapsed).put("errorCode", JSONObject.NULL)
+            recordAiCoreTrial(o)
+            o.toString()
         } catch (e: Exception) {
-            "Erreur checkStatus() AICore : ${e.javaClass.simpleName}: ${e.message}"
+            o.put("state", "ERROR").put("code", -1).put("durationMs", 0)
+                .put("errorCode", e.javaClass.simpleName).put("error", e.message ?: "")
+            recordAiCoreTrial(o)
+            o.toString()
         }
     }
 
     private fun aiCoreGenerate(prompt: String): String {
-        if (prompt.isBlank()) return "Erreur : prompt vide."
+        val o = JSONObject().apply { aiCoreMeta(this) }
+        if (prompt.isBlank()) {
+            o.put("state", "ERROR").put("code", -1).put("errorCode", "EMPTY_PROMPT").put("text", JSONObject.NULL)
+            return o.toString()
+        }
         return try {
             val m = aiCoreModel()
             val status = m.checkStatus().get(15, TimeUnit.SECONDS)
             if (status != 3) {
-                return "AICore indisponible actuellement (statut $status) — aucun prompt envoyé."
+                o.put("state", "UNAVAILABLE").put("code", status).put("errorCode", "NOT_AVAILABLE").put("text", JSONObject.NULL)
+                recordAiCoreTrial(o)
+                return o.toString()
             }
             val start = System.currentTimeMillis()
             val response = m.generateContent(prompt).get(60, TimeUnit.SECONDS)
             val elapsed = System.currentTimeMillis() - start
             val candidates = response.candidates
-            val text = if (candidates.isEmpty()) "(aucun candidat)" else candidates[0].text
-            "$text\n\n(${candidates.size} candidat(s), ${elapsed}ms, AICore/Gemini Nano on-device — pont natif Hexora)"
+            val text = if (candidates.isEmpty()) "" else candidates.first().text
+            o.put("state", if (text.isBlank()) "EMPTY" else "OK")
+                .put("code", status).put("text", text).put("candidates", candidates.size)
+                .put("durationMs", elapsed).put("errorCode", JSONObject.NULL)
+            recordAiCoreTrial(o)
+            o.toString()
         } catch (e: Exception) {
-            "Erreur generateContent() AICore : ${e.javaClass.simpleName}: ${e.message}"
+            o.put("state", "ERROR").put("code", -1).put("text", JSONObject.NULL)
+                .put("errorCode", e.javaClass.simpleName).put("error", e.message ?: "")
+            recordAiCoreTrial(o)
+            o.toString()
         }
     }
 
     // ---------- OEM / systeme (sans OP15 Toolkit) ----------
     private val speechLock = Any()
-    private fun oemSpeak(text: String): String = synchronized(speechLock) { speakOne(text) }
+    private fun oemSpeak(text: String): String = synchronized(speechLock) {
+        // Garde-fou doc 03 : un simple panneau de traduction ouvert ne produit aucun texte traduit,
+        // la synthese vocale doit rester silencieuse plutot que lire un message technique.
+        val t = text.trim()
+        val panelOnly = t.contains("Panneau de traduction OEM ColorOS ouvert", ignoreCase = true) ||
+            t.contains("Traduction non extraite", ignoreCase = true) ||
+            ("\"translated\":false" in t.replace(" ", "") && ("\"status\":\"panel_open\"" in t.replace(" ", "") || "\"status\":\"timeout\"" in t.replace(" ", "") || "\"status\":\"unavailable\"" in t.replace(" ", "")))
+        if (panelOnly || t.isEmpty()) return "Synthese vocale silencieuse : aucune traduction exploitable n'a ete obtenue (panneau OEM seul ou texte vide)."
+        speakOne(text)
+    }
 
     private fun speakOne(text: String): String {
         if (text.isBlank()) return "texte vide"
@@ -914,26 +990,35 @@ class BridgeService : Service() {
 
     // ---------- AI Unit / traduction OEM (sans OP15 Toolkit) ----------
     private fun aiunitStatus(): String {
+        val o = JSONObject()
+        o.put("schema", 1).put("time_ms", System.currentTimeMillis())
         val aiunit = try {
             val pi = packageManager.getPackageInfo("com.oplus.aiunit", android.content.pm.PackageManager.GET_PERMISSIONS)
-            val perms = pi.requestedPermissions?.size ?: 0
-            "com.oplus.aiunit installe (version ${pi.versionName}, $perms permissions declarees)"
-        } catch (e: Exception) {
-            "com.oplus.aiunit non installe"
+            o.put("aiunitInstalled", true).put("aiunitVersion", pi.versionName ?: JSONObject.NULL)
+                .put("aiunitPermissions", pi.requestedPermissions?.size ?: 0)
+            true
+        } catch (_: Exception) {
+            o.put("aiunitInstalled", false).put("aiunitVersion", JSONObject.NULL).put("aiunitPermissions", 0)
+            false
         }
-        val translatePkg = try {
+        val translate = try {
             val pi = packageManager.getPackageInfo("com.coloros.translate", 0)
-            "com.coloros.translate installe (version ${pi.versionName})"
-        } catch (e: Exception) {
-            "com.coloros.translate non installe"
+            o.put("translateInstalled", true).put("translateVersion", pi.versionName ?: JSONObject.NULL)
+            true
+        } catch (_: Exception) {
+            o.put("translateInstalled", false).put("translateVersion", JSONObject.NULL)
+            false
         }
         val resolver = try {
             val i = Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain").setPackage("com.coloros.translate")
             packageManager.resolveActivity(i, 0) != null
         } catch (_: Exception) { false }
-        return "$aiunit. $translatePkg. Resolveur ACTION_PROCESS_TEXT=$resolver. " +
-            "Extraction du texte traduit: non implementee (le pont ouvre le panneau OEM, ne recupere pas la traduction). " +
-            "Appel Binder generique AI Unit non implemente dans le pont natif."
+        o.put("processTextResolver", resolver)
+        o.put("translationExtractionAvailable", false)
+        o.put("directInferenceAvailable", false)
+        o.put("note", if (aiunit) "presence du paquet AI Unit verifiee; acces direct a l'inference non demontre (interface constructeur non utilisee)" else "AI Unit absent")
+        o.put("translationNote", if (translate && resolver) "panneau OEM ouvrable; aucun texte traduit n'est extrait par le pont" else "traduction OEM indisponible ou non resolue")
+        return o.toString()
     }
 
     // ---------- OCR on-device (ML Kit Text Recognition, sans OP15) ----------
@@ -972,13 +1057,150 @@ class BridgeService : Service() {
     }
 
     // ---------- Diagnostic ressources pendant inférence / cycles longs ----------
+    private fun procRollup(pid: Int): JSONObject? {
+        return try {
+            val f = File("/proc/$pid/smaps_rollup")
+            if (!f.canRead()) return null
+            val o = JSONObject().put("pid", pid)
+            f.forEachLine { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2) {
+                    val key = parts[0].trimEnd(':').lowercase()
+                    val v = parts[1].toLongOrNull() ?: return@forEachLine
+                    when (key) {
+                        "pss" -> o.put("pss_kb", v)
+                        "rss" -> o.put("rss_kb", v)
+                        "pss_anon" -> o.put("pss_anon_kb", v)
+                        "pss_file" -> o.put("pss_file_kb", v)
+                        "pss_shmem" -> o.put("pss_shmem_kb", v)
+                        "private_dirty" -> o.put("private_dirty_kb", v)
+                        "shared_dirty" -> o.put("shared_dirty_kb", v)
+                    }
+                }
+            }
+            o
+        } catch (_: Throwable) { null }
+    }
+
+    private fun nodeProcesses(): JSONArray {
+        val arr = JSONArray()
+        try {
+            val self = android.os.Process.myPid()
+            File("/proc").listFiles()?.forEach { d ->
+                if (!d.name.all { it.isDigit() }) return@forEach
+                val pid = d.name.toIntOrNull() ?: return@forEach
+                val cmd = try { File(d, "cmdline").readText().replace('\u0000', ' ').trim() } catch (_: Throwable) { "" }
+                if (cmd.isEmpty() || pid == self) return@forEach
+                if (!(cmd.contains("libnode.so") || Regex("(^|/)node(\\.exe)?\\s").containsMatchIn(cmd))) return@forEach
+                val r = procRollup(pid) ?: JSONObject().put("pid", pid)
+                r.put("cmd", cmd.take(120))
+                arr.put(r)
+            }
+        } catch (_: Throwable) {}
+        // Repli root (SELinux peut masquer /proc/<pid>/cmdline aux apps non root) : ps + smaps_rollup.
+        if (arr.length() == 0) {
+            try {
+                val cmd = "ps -A -o PID,NAME,ARGS 2>/dev/null | while read pid name rest; do " +
+                    "case \"\$name\" in *libnode*|node|nodejs) " +
+                    "echo \"PID \$pid \$name\"; cat /proc/\$pid/smaps_rollup 2>/dev/null | " +
+                    "grep -E \"^(Pss|Rss|Pss_Anon|Pss_File|Shared_Dirty|Private_Dirty):\";; esac; done"
+                val out = rootExec(cmd, 4000)
+                var cur: JSONObject? = null
+                out.lines().forEach { line ->
+                    val t = line.trim()
+                    if (t.startsWith("PID ")) {
+                        val parts = t.split(Regex("\\s+"))
+                        val pid = parts.getOrNull(1)?.toIntOrNull()
+                        val name = parts.getOrNull(2).orEmpty()
+                        if (pid != null) {
+                            cur = JSONObject().put("pid", pid).put("cmd", name).put("source", "root_fallback")
+                            arr.put(cur)
+                        }
+                    } else if (cur != null && t.contains(":")) {
+                        val parts = t.split(Regex("\\s+"))
+                        val key = parts[0].trimEnd(':').lowercase()
+                        val v = parts.getOrNull(1)?.toLongOrNull() ?: return@forEach
+                        when (key) {
+                            "pss" -> cur?.put("pss_kb", v)
+                            "rss" -> cur?.put("rss_kb", v)
+                            "pss_anon" -> cur?.put("pss_anon_kb", v)
+                            "pss_file" -> cur?.put("pss_file_kb", v)
+                            "shared_dirty" -> cur?.put("shared_dirty_kb", v)
+                            "private_dirty" -> cur?.put("private_dirty_kb", v)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return arr
+    }
+
+    private fun zramInfo(): JSONObject {
+        val o = JSONObject()
+        var swapsText = ""
+        try {
+            swapsText = File("/proc/swaps").readText()
+        } catch (_: Throwable) {}
+        if (swapsText.isBlank()) {
+            try { swapsText = rootExec("cat /proc/swaps 2>/dev/null", 2500) } catch (_: Throwable) {}
+        }
+        try {
+            if (swapsText.isNotBlank()) {
+                val lines = swapsText.lines().filter { it.isNotBlank() }
+                o.put("swaps", lines.joinToString("\n").take(500))
+                val z = lines.firstOrNull { it.contains("zram") }
+                if (z != null) {
+                    val parts = z.trim().split(Regex("\\s+"))
+                    if (parts.size >= 4) {
+                        o.put("zram_size_kb", parts[2].toLongOrNull() ?: -1L)
+                        o.put("zram_used_kb", parts[3].toLongOrNull() ?: -1L)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            val fields = File("/sys/block/zram0/mm_stat").readText().trim().split(Regex("\\s+"))
+            if (fields.size >= 3) {
+                o.put("zram_orig_bytes", fields[0].toLongOrNull() ?: -1L)
+                o.put("zram_compr_bytes", fields[1].toLongOrNull() ?: -1L)
+                o.put("zram_mem_used_bytes", fields[2].toLongOrNull() ?: -1L)
+            }
+        } catch (_: Throwable) {}
+        return o
+    }
+
+    private fun thermalZones(): JSONArray {
+        val arr = JSONArray()
+        try {
+            val dirs = File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") } ?: return arr
+            dirs.sortedBy { it.name }.take(24).forEach { d ->
+                try {
+                    val type = File(d, "type").readText().trim()
+                    val raw = File(d, "temp").readText().trim().toDoubleOrNull() ?: return@forEach
+                    val o = JSONObject().put("zone", d.name).put("type", type).put("raw", raw)
+                    if (raw > 1000 || raw < -1000) o.put("temp_c", raw / 1000.0) else o.put("temp_c", raw)
+                    arr.put(o)
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+        return arr
+    }
+
     private fun diagSample(): String {
         val o = JSONObject()
+        val selfPid = android.os.Process.myPid()
         o.put("time_ms", System.currentTimeMillis())
+        o.put("elapsed_realtime_ms", android.os.SystemClock.elapsedRealtime())
+        o.put("pid", selfPid)
+        o.put("app_pid", selfPid)
         try {
             val mi = android.os.Debug.MemoryInfo()
             android.os.Debug.getMemoryInfo(mi)
             o.put("pss_kb", mi.totalPss)
+            try {
+                o.put("pss_private_kb", mi.totalPrivateDirty)
+                o.put("pss_shared_kb", mi.totalSharedDirty)
+            } catch (_: Throwable) {}
         } catch (_: Throwable) { o.put("pss_kb", -1) }
         try {
             val status = File("/proc/self/status").readText()
@@ -986,15 +1208,28 @@ class BridgeService : Service() {
                 Regex("^$key:\\s+(\\d+)", RegexOption.MULTILINE).find(status)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
             o.put("vm_rss_kb", num("VmRSS"))
             o.put("vm_hwm_kb", num("VmHWM"))
+            o.put("rss_anon_kb", num("RssAnon"))
+            o.put("rss_file_kb", num("RssFile"))
+            o.put("rss_shmem_kb", num("RssShmem"))
+            o.put("vm_swap_kb", num("VmSwap"))
             o.put("threads", num("Threads"))
         } catch (_: Throwable) {}
         try { o.put("fds", File("/proc/self/fd").list()?.size ?: -1) } catch (_: Throwable) { o.put("fds", -1) }
+        try { procRollup(selfPid)?.let { o.put("smaps_rollup", it) } } catch (_: Throwable) {}
+        try { o.put("node_processes", nodeProcesses()) } catch (_: Throwable) { o.put("node_processes", JSONArray()) }
+        try { o.put("zram", zramInfo()) } catch (_: Throwable) {}
         try {
             val mem = File("/proc/meminfo").readText()
             fun kb(key: String): Long =
                 Regex("^$key:\\s+(\\d+)", RegexOption.MULTILINE).find(mem)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+            o.put("mem_total_kb", kb("MemTotal"))
             o.put("mem_available_kb", kb("MemAvailable"))
             o.put("mem_free_kb", kb("MemFree"))
+            o.put("buffers_kb", kb("Buffers"))
+            o.put("cached_kb", kb("Cached"))
+            o.put("shmem_kb", kb("Shmem"))
+            o.put("sreclaimable_kb", kb("SReclaimable"))
+            o.put("swap_total_kb", kb("SwapTotal"))
             o.put("swap_free_kb", kb("SwapFree"))
         } catch (_: Throwable) {}
         try {
@@ -1005,6 +1240,7 @@ class BridgeService : Service() {
                 o.put("thermal_headroom_10s", if (hr.isNaN()) JSONObject.NULL else hr.toDouble())
             }
         } catch (_: Throwable) {}
+        try { o.put("thermal_zones", thermalZones()) } catch (_: Throwable) {}
         try {
             val b = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             if (b != null) {
@@ -1100,6 +1336,7 @@ class BridgeService : Service() {
                     val oldPid = runCatching { pidFile.readText().trim().toIntOrNull() }.getOrNull()
                     runCatching {
                         rootExec("pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
+                            "pkill -f \"[l]ibnode.so ./server.mjs\" 2>/dev/null; " +
                             (if (oldPid != null && oldPid > 0) "kill -9 $oldPid 2>/dev/null; " else "") +
                             "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token 2>/dev/null; " +
                             "chmod 600 /data/local/tmp/hexora-bridge.token 2>/dev/null; true", 6000)
@@ -1125,7 +1362,8 @@ class BridgeService : Service() {
                         append("export HOME='${runtimeDir.absolutePath}' TMPDIR='${runtimeDir.absolutePath}'\n")
                         append("export HEXORA_MODELS_DIR='${File(filesDir, "models").absolutePath}'\n")
                         append("export NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken'\n")
-                        append("'${nodeBin.absolutePath}' './server.mjs'\n")
+                        // exec : le PID ecrit dans backend.pid est celui de Node (kill fiable au redemarrage).
+                        append("exec '${nodeBin.absolutePath}' './server.mjs'\n")
                         append("echo \"node exit=\$?\"\n")
                     })
                     runCatching { launch.setReadable(true, true); launch.setExecutable(true, true) }

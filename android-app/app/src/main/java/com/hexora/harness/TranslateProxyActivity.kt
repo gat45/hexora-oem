@@ -6,7 +6,8 @@ import android.os.Bundle
 
 /**
  * Activity invisible : ouvre le panneau de traduction OEM ColorOS via ACTION_PROCESS_TEXT.
- * La réponse est corrélée par reqId (une réponse tardive ne complète pas une autre demande).
+ * La reponse est correlee par reqId (une reponse tardive ne complete pas une autre demande).
+ * L'ouverture du panneau n'est jamais enregistree comme une traduction (translated=false).
  */
 class TranslateProxyActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -14,7 +15,7 @@ class TranslateProxyActivity : Activity() {
         val reqId = intent?.getStringExtra("reqId")
         val text = intent?.getStringExtra("text").orEmpty()
         if (text.isBlank()) {
-            OemTranslate.complete(reqId, "texte vide")
+            OemTranslate.complete(reqId, OemTranslate.errorResponse(reqId, "texte vide"))
             finish()
             return
         }
@@ -26,9 +27,16 @@ class TranslateProxyActivity : Activity() {
         try {
             startActivity(i)
             // Ne jamais presenter l'ouverture du panneau comme une traduction extraite.
-            OemTranslate.complete(reqId, "Panneau de traduction OEM ColorOS ouvert avec le texte. Traduction non extraite par le pont (aucun texte traduit retourné).")
+            OemTranslate.complete(
+                reqId,
+                OemTranslate.panelOpenResponse(
+                    reqId,
+                    text,
+                    "Panneau de traduction OEM ColorOS ouvert avec le texte. Traduction non extraite par le pont (aucun texte traduit retourne).",
+                ),
+            )
         } catch (e: Exception) {
-            OemTranslate.complete(reqId, "Traducteur OEM ColorOS indisponible : ${e.message}")
+            OemTranslate.complete(reqId, OemTranslate.errorResponse(reqId, "Traducteur OEM ColorOS indisponible : ${e.message}"))
         }
         finish()
     }
