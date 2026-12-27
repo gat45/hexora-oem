@@ -53,6 +53,7 @@ class BridgeService : Service() {
         4, 16, 60L, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue<Runnable>(128)
     )
     private val clients = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
+    @Volatile private var backendThread: Thread? = null
     private val suLock = Object()
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -207,7 +208,12 @@ class BridgeService : Service() {
             var type = "text/plain; charset=utf-8"
             var text: String
             when {
-                method == "GET" && path == "/health" -> { type = "application/json"; text = "{\"ok\":true,\"service\":\"hexora-bridge\",\"aicore\":true,\"root\":true}" }
+                method == "GET" && path == "/health" -> {
+                    type = "application/json"
+                    val aicorePackage = try { packageManager.getPackageInfo("com.google.android.aicore", 0); true } catch (_: Exception) { false }
+                    val rootBinary = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").any { File(it).exists() }
+                    text = "{\"ok\":true,\"service\":\"hexora-bridge\",\"aicore\":$aicorePackage,\"root\":$rootBinary}"
+                }
                 method == "GET" && path == "/qwen/status" -> text = QwenEngineHost.status()
                 method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
                 method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(args.optString("prompt", ""))
@@ -261,7 +267,10 @@ class BridgeService : Service() {
         var state = 0
         while (buf.size() < 16384) {
             val b = input.read()
-            if (b < 0) return null
+            if (b < 0) {
+                if (buf.size() == 0) return null
+                throw BridgeIO.ProtocolError(431)
+            }
             buf.write(b)
             state = when {
                 (state == 0 || state == 2) && b == '\r'.code -> state + 1
@@ -606,43 +615,55 @@ class BridgeService : Service() {
     } catch (_: Exception) { false }
 
     private fun ensureBackend() {
-        Thread({
-            try {
-                // Staging temporaire + DATA_DIR persistant (/data/local/tmp/hexora-runtime/data) :
-                // ne jamais supprimer $R ni ses données (notes, sessions, mémoire, réglages, journaux).
-                val runtime = java.nio.file.Files.createTempDirectory(
-                    (getExternalFilesDir(null) ?: filesDir).toPath(), "stage-"
-                ).toFile()
+        synchronized(this) {
+            if (backendThread?.isAlive == true) return
+            val thread = Thread({
                 try {
-                    copyAssetDir("harness", File(runtime, "harness"))
-                    copyAssetDir("nodelibs", File(runtime, "nodelibs"))
-                    val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
-                    if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
-                    nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
-                    val rt = runtime.absolutePath
-                    val modelsDir = File(filesDir, "models").absolutePath
-                    val cmd = "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
-                        "R=/data/local/tmp/hexora-runtime; " +
-                        "mkdir -p \$R/data || exit 1; " +
-                        "rm -rf \$R/harness \$R/nodelibs; " +
-                        "cp -r \"$rt/harness\" \"$rt/nodelibs\" \"$rt/libnode.so\" \$R/ || exit 1; " +
-                        "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
-                        "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
-                        "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
-                        "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
-                        "HEXORA_MODELS_DIR='$modelsDir' " +
-                        "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
-                        "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null > \$R/backend.log 2>&1 & " +
-                        "sleep 2; head -c 300 \$R/backend.log"
-                    val out = rootExecGlobal(cmd, 30000)
-                    Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
-                } finally {
-                    if (!runtime.deleteRecursively()) Log.w(TAG, "Nettoyage du staging incomplet")
+                    // Staging temporaire + DATA_DIR persistant (/data/local/tmp/hexora-runtime/data) :
+                    // ne jamais supprimer $R ni ses données (notes, sessions, mémoire, réglages, journaux).
+                    val runtime = java.nio.file.Files.createTempDirectory(
+                        (getExternalFilesDir(null) ?: filesDir).toPath(), "stage-"
+                    ).toFile()
+                    try {
+                        copyAssetDir("harness", File(runtime, "harness"))
+                        copyAssetDir("nodelibs", File(runtime, "nodelibs"))
+                        val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
+                        if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
+                        nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
+                        if (!running) return@Thread
+                        val rt = runtime.absolutePath
+                        val modelsDir = File(filesDir, "models").absolutePath
+                        // Copie validée dans $R/.stage AVANT d'arrêter l'ancien backend ; data jamais touché.
+                        val cmd = "R=/data/local/tmp/hexora-runtime; " +
+                            "mkdir -p \$R/data \$R/.stage || exit 1; " +
+                            "rm -rf \$R/.stage/*; " +
+                            "cp -r \"$rt/harness\" \"$rt/nodelibs\" \"$rt/libnode.so\" \$R/.stage/ || exit 1; " +
+                            "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
+                            "sleep 1; " +
+                            "rm -rf \$R/harness \$R/nodelibs; " +
+                            "mv \$R/.stage/harness \$R/harness && mv \$R/.stage/nodelibs \$R/nodelibs && mv \$R/.stage/libnode.so \$R/libnode.so || exit 1; " +
+                            "rmdir \$R/.stage; " +
+                            "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
+                            "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
+                            "echo \"--- redeploiement $(date) ---\" >> \$R/backend.log; " +
+                            "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
+                            "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
+                            "HEXORA_MODELS_DIR='$modelsDir' " +
+                            "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
+                            "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null >> \$R/backend.log 2>&1 & " +
+                            "sleep 2; tail -c 300 \$R/backend.log"
+                        val out = rootExecGlobal(cmd, 30000)
+                        Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
+                    } finally {
+                        if (!runtime.deleteRecursively()) Log.w(TAG, "Nettoyage du staging incomplet")
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "backend embarque: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "backend embarque: ${e.message}")
-            }
-        }, "hexora-backend-start").start()
+            }, "hexora-backend-start")
+            backendThread = thread
+            thread.start()
+        }
     }
 
     // Le namespace de montage de l'app masque /data/user/0 des autres apps (isolation Android).

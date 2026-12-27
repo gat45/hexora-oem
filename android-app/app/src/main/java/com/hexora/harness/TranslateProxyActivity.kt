@@ -4,13 +4,17 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 
-/** Activity invisible : demande la traduction au moteur OEM ColorOS via ACTION_PROCESS_TEXT et renvoie le resultat. */
+/**
+ * Activity invisible : ouvre le panneau de traduction OEM ColorOS via ACTION_PROCESS_TEXT.
+ * La réponse est corrélée par reqId (une réponse tardive ne complète pas une autre demande).
+ */
 class TranslateProxyActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val reqId = intent?.getStringExtra("reqId")
         val text = intent?.getStringExtra("text").orEmpty()
         if (text.isBlank()) {
-            OemTranslate.complete("texte vide")
+            OemTranslate.complete(reqId, "texte vide")
             finish()
             return
         }
@@ -21,14 +25,10 @@ class TranslateProxyActivity : Activity() {
             .setPackage("com.coloros.translate")
         try {
             startActivity(i)
-            OemTranslate.complete("Écran de traduction OEM ColorOS ouvert avec le texte : le résultat s'affiche dans le panneau de traduction (moteur local NPU).")
+            OemTranslate.complete(reqId, "Écran de traduction OEM ColorOS ouvert avec le texte : le résultat s'affiche dans le panneau de traduction.")
         } catch (e: Exception) {
-            OemTranslate.complete("Traducteur OEM ColorOS indisponible : ${e.message}")
+            OemTranslate.complete(reqId, "Traducteur OEM ColorOS indisponible : ${e.message}")
         }
         finish()
-    }
-
-    companion object {
-        private const val REQ = 4201
     }
 }

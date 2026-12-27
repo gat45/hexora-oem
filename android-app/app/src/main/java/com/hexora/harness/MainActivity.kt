@@ -75,6 +75,13 @@ class MainActivity : Activity() {
         }
         web.webViewClient = object : WebViewClient() {
             private var requestFailed = false
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url ?: return true
+                val current = try { android.net.Uri.parse(lastUrl) } catch (_: Exception) { null }
+                val same = current != null && target.scheme == current.scheme &&
+                    target.host == current.host && target.port == current.port
+                return !same // navigation hors backend bloquée
+            }
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 requestFailed = false
             }
@@ -129,6 +136,10 @@ class MainActivity : Activity() {
             text = "Ouvrir"
             setOnClickListener {
                 val base = normalize(urlInput.text.toString())
+                if (!isAllowedBackend(base)) {
+                    android.widget.Toast.makeText(this@MainActivity, "URL refusée : http(s) loopback ou réseau local (192.168.x / 10.x / 172.16-31.x) uniquement", android.widget.Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
                 prefs.edit().putString("url", base).apply()
                 this@MainActivity.overlay.visibility = View.GONE
                 web.removeCallbacks(retry)
@@ -160,6 +171,25 @@ class MainActivity : Activity() {
         var u = raw.trim()
         if (!u.startsWith("http://") && !u.startsWith("https://")) u = "http://$u"
         return u.trimEnd('/')
+    }
+
+    /** Autorise uniquement http(s) vers loopback ou un réseau privé (PC avec adb reverse / LAN). */
+    private fun isAllowedBackend(url: String): Boolean {
+        return try {
+            val uri = android.net.Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return false
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            val host = uri.host?.lowercase() ?: return false
+            if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true
+            val parts = host.split(".")
+            if (parts.size == 4 && parts.all { val n = it.toIntOrNull(); n != null && n in 0..255 }) {
+                val a = parts[0].toInt()
+                val b = parts[1].toInt()
+                return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)
+            }
+            false
+        } catch (_: Exception) { false }
     }
 
     /** Ajoute le jeton d'installation au backend local (127.0.0.1:4317) uniquement. */

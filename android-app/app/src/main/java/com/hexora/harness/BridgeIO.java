@@ -52,7 +52,15 @@ final class BridgeIO {
             close(process.getInputStream());
             close(process.getErrorStream());
             close(process.getOutputStream());
-            if (reader.isAlive()) reader.interrupt();
+            if (reader.isAlive()) {
+                reader.interrupt();
+                try {
+                    reader.join(1000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (reader.isAlive()) reader.interrupt();
+            }
         }
     }
 
