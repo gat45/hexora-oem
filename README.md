@@ -88,6 +88,7 @@ node --test
 - `docs/27-ALLOCATEUR-TROIS-MODES-DIAGNOSTIC.md` — corrections FNV01–FNV06, modes `HEXORA_ALLOC_FNV=off|diagnostic|force`, sérialisation `batch_req_seq` (`seq_mtx`), tests réels : `off` prêt, `diagnostic` prêt malgré mismatchs layer 39, `force` → HX40 ; état persistant après échec.
 - `docs/28-UFS-BENCHMARK-HISTORIQUE-REJOUE.md` — rejeu du benchmark UFS historique Hexora (`ufs_bench.c`, O_DIRECT) sur le GGUF Qwen4 réel : 2218–2480,6 MiB/s (4 threads, 4 MiB, 4 GiB lus), pas encore 3180 MiB/s.
 - `docs/29-UFS-QWEN4-EXPERTS-4-8-16-LECTEURS.md` — lectures réelles des experts Qwen4 (`layer_000.bin`) à 4/8/16 lecteurs, blocs 4 MiB, O_DIRECT : médianes 2763,5 / 2481,1 / 2765,1 MiB/s, pics jusqu'à 3009,8 MiB/s ; 3,66 GiB/s non atteint.
+- `docs/30-MESURE-IO-REEL-PAR-TOKEN-QWEN4.md` — mesure `/proc/<pid>/io` pendant 48 tokens réels : 116,3 Mo/token `rchar`, 125,6 Mo/token `read_bytes`, 156 lectures/token, 1 717 défauts experts (~2,0× les poids utiles).
 
 ## Licence / clean-room
 
