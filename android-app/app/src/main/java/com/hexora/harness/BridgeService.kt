@@ -246,6 +246,7 @@ class BridgeService : Service() {
                     text = "annulation de génération demandée"
                 }
                 method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
+                method == "GET" && path == "/diag/sample" -> { type = "application/json"; text = diagSample() }
                 method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
                 method == "POST" && path == "/ui/act" -> text = uiAct(args)
                 method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
@@ -645,6 +646,10 @@ class BridgeService : Service() {
     }
 
     private fun oemNotify(title: String, text: String): String {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return "Permission notifications refusee (POST_NOTIFICATIONS) : autorise Hexora Harness dans les parametres puis relance oem_notify."
+        }
         val nm = getSystemService(NotificationManager::class.java) ?: return "NotificationManager indisponible"
         nm.createNotificationChannel(NotificationChannel("hexora_alert", "Hexora Harness", NotificationManager.IMPORTANCE_DEFAULT))
         val n = Notification.Builder(this, "hexora_alert")
@@ -655,9 +660,14 @@ class BridgeService : Service() {
             .build()
         return try {
             nm.notify(1001, n)
-            val observed = try {
-                nm.activeNotifications?.any { it.id == 1001 && it.packageName == packageName } == true
-            } catch (_: Exception) { false }
+            var observed = false
+            for (i in 0 until 8) {
+                observed = try {
+                    nm.activeNotifications?.any { it.id == 1001 && it.packageName == packageName } == true
+                } catch (_: Exception) { false }
+                if (observed) break
+                Thread.sleep(100)
+            }
             if (observed) "Notification postee et observee (id 1001) : $title"
             else "Notification demandee (id 1001), presence non confirmee par NotificationManager : $title"
         } catch (e: Exception) { "Erreur notification : ${e.message}" }
@@ -881,8 +891,64 @@ class BridgeService : Service() {
     // ---------- root local (su) / fichiers / capture ----------
     private fun rootWrite(path: String, b64: String): String {
         if (path.isBlank()) return "chemin vide"
+        if (!path.startsWith("/")) return "chemin absolu requis"
+        val clean = b64.replace("\r", "").replace("\n", "").trim()
+        if (!Regex("^[A-Za-z0-9+/]*={0,2}$").matches(clean)) return "base64 invalide"
         val esc = path.replace("'", "'\\''")
-        return rootExec("printf '%s' '$b64' | base64 -d > '$esc' && chmod 644 '$esc' && ls -l '$esc'", 15000)
+        // Écriture atomique : fichier temporaire dans le même dossier puis mv (rename atomique).
+        val cmd = "T='$esc.tmp.$$'; " +
+            "if printf '%s' '$clean' | base64 -d > \"\$T\" && chmod 644 \"\$T\" && mv -f \"\$T\" '$esc'; " +
+            "then ls -l '$esc'; else rm -f \"\$T\"; echo 'Ecriture atomique echouee'; fi"
+        return rootExec(cmd, 15000)
+    }
+
+    // ---------- Diagnostic ressources pendant inférence / cycles longs ----------
+    private fun diagSample(): String {
+        val o = JSONObject()
+        o.put("time_ms", System.currentTimeMillis())
+        try {
+            val mi = android.os.Debug.MemoryInfo()
+            android.os.Debug.getMemoryInfo(mi)
+            o.put("pss_kb", mi.totalPss)
+        } catch (_: Throwable) { o.put("pss_kb", -1) }
+        try {
+            val status = File("/proc/self/status").readText()
+            fun num(key: String): Long =
+                Regex("^$key:\\s+(\\d+)", RegexOption.MULTILINE).find(status)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+            o.put("vm_rss_kb", num("VmRSS"))
+            o.put("vm_hwm_kb", num("VmHWM"))
+            o.put("threads", num("Threads"))
+        } catch (_: Throwable) {}
+        try { o.put("fds", File("/proc/self/fd").list()?.size ?: -1) } catch (_: Throwable) { o.put("fds", -1) }
+        try {
+            val mem = File("/proc/meminfo").readText()
+            fun kb(key: String): Long =
+                Regex("^$key:\\s+(\\d+)", RegexOption.MULTILINE).find(mem)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+            o.put("mem_available_kb", kb("MemAvailable"))
+            o.put("mem_free_kb", kb("MemFree"))
+            o.put("swap_free_kb", kb("SwapFree"))
+        } catch (_: Throwable) {}
+        try {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) {
+                o.put("thermal_status", pm.currentThermalStatus)
+                val hr = try { pm.getThermalHeadroom(10) } catch (_: Exception) { Float.NaN }
+                o.put("thermal_headroom_10s", if (hr.isNaN()) JSONObject.NULL else hr.toDouble())
+            }
+        } catch (_: Throwable) {}
+        try {
+            val b = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                o.put("battery_temp_c", b.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, -1) / 10.0)
+                o.put("battery_level", b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1))
+                o.put("battery_status", b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1))
+            }
+        } catch (_: Throwable) {}
+        try {
+            val la = File("/proc/loadavg").readText().trim().split(" ").firstOrNull()?.toDoubleOrNull()
+            if (la != null) o.put("loadavg_1m", la)
+        } catch (_: Throwable) {}
+        return o.toString()
     }
 
     private fun captureScreen(): ByteArray? {
