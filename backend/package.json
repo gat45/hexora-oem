@@ -1,0 +1,12 @@
+{
+  "name": "hexora-harness-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hexora Harness backend — agent Android autonome, fournisseurs OpenAI-compatibles, outils adb, confirmations, SSE",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=20" }
+}

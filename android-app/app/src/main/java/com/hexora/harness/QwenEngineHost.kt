@@ -52,10 +52,46 @@ object QwenEngineHost {
     // puis load sans rappeler init). Le libérer (shutdown) seulement à la fin du processus.
     private var cachedEngine: com.mobiinfer.demo.LlamaEngine? = null
     private var cachedInitDone = false
+    @Volatile private var hasSuccessfulLoad = false
     private var engineGeneration = -1
-    private var cleanupLatch: CountDownLatch? = null
+    private class StopResult(val latch: CountDownLatch, val report: AtomicReference<String>)
+    private var currentStop: StopResult? = null
     @Volatile private var handoffTracePath: String = ""
-    @Volatile private var visionLoaded = false
+    // P24 : la vision n'est valide que pour une generation de moteur precise.
+    @Volatile private var visionLoadedGeneration: Int = -1
+    private class VisionLoad(
+        val engine: com.mobiinfer.demo.LlamaEngine,
+        val generation: Int,
+        val done: CountDownLatch = CountDownLatch(1),
+        val result: AtomicReference<String> = AtomicReference("vision non tentee"),
+    ) {
+        @Volatile var abandoned: Boolean = false
+        @Volatile var started: Boolean = false
+    }
+    private var visionInFlight: VisionLoad? = null
+    @Volatile private var localApiKey: String = ""
+
+    /** Cle API locale Qwen (par processus, partagee avec le backend via fichier prive). */
+    fun currentLocalApiKey(): String = localApiKey
+
+    private fun apiKeyFile(context: Context): File =
+        File(File(context.filesDir, "backend").apply { mkdirs() }, "qwen_api.key")
+
+    private fun ensureLocalApiKey(context: Context): String {
+        val existing = localApiKey
+        if (existing.isNotEmpty() && existing.length >= 32) return existing
+        val bytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(bytes)
+        val key = bytes.joinToString("") { "%02x".format(it) }
+        val f = apiKeyFile(context)
+        try {
+            f.writeText(key)
+            f.setReadable(true, true)
+            f.setWritable(true, true)
+        } catch (t: Throwable) { Log.w(TAG, "ecriture cle API locale: ${t.message}") }
+        localApiKey = key
+        return key
+    }
 
     fun status(): String = buildString {
         val head = if (state.startsWith("prêt")) {
@@ -74,6 +110,7 @@ object QwenEngineHost {
             val c = java.net.URL("http://127.0.0.1:$port/v1/status").openConnection() as java.net.HttpURLConnection
             c.connectTimeout = 1200
             c.readTimeout = 1200
+            if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
             try {
                 if (c.responseCode != 200) return "HTTP ${c.responseCode}"
                 val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -102,6 +139,7 @@ object QwenEngineHost {
             c.connectTimeout = 3000
             c.readTimeout = 30000
             c.setRequestProperty("Content-Type", "application/json")
+            if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             if (code != 200) {
@@ -156,6 +194,16 @@ object QwenEngineHost {
                 try {
                     Thread.sleep(1500)
                     if (cancelled(gen)) return@execute
+                    // BUG-01 : revalider POISONED au moment effectif du demarrage (pas seulement a l'appel).
+                    val blockedByPoison = synchronized(lock) {
+                        if (poisoned) {
+                            state = "empoisonne: redemarrage dans ce processus interdit"
+                            detail = poisonReason
+                            started = false
+                            true
+                        } else false
+                    }
+                    if (blockedByPoison) return@execute
                     load(app, gen)
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
@@ -172,69 +220,138 @@ object QwenEngineHost {
         synchronized(lock) {
             if (generation == gen) {
                 started = false
-                if (!stopRequested) state = message
+                if (!stopRequested && !poisoned) state = message
             }
+        }
+    }
+
+    private fun visionOwnerLocked(w: VisionLoad): Boolean =
+        !w.abandoned && !poisoned && !stopRequested &&
+            engine === w.engine && engineGeneration == w.generation &&
+            engineGeneration >= 0 && hasSuccessfulLoad
+
+    /** Attend que l'API locale ne soit plus occupee (P26) avant de charger le projecteur vision. */
+    private fun waitLocalApiIdle(port: Int, timeoutMs: Long, w: VisionLoad): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (w.abandoned || !synchronized(lock) { !poisoned && !stopRequested && engine === w.engine && engineGeneration == w.generation }) {
+                return false
+            }
+            try {
+                val c = java.net.URL("http://127.0.0.1:$port/v1/status").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 800
+                c.readTimeout = 800
+                if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
+                try {
+                    if (c.responseCode == 200) {
+                        val o = JSONObject(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                        val stateStr = o.optString("state", "")
+                        if (stateStr == "idle" || stateStr.isEmpty()) return true
+                    }
+                } finally { c.disconnect() }
+            } catch (_: Exception) { /* reessayer jusqu'au delai */ }
+            try { Thread.sleep(100) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); return false }
+        }
+        return false
+    }
+
+    private fun runVisionLoad(app: Context, w: VisionLoad) {
+        var result = "vision non tentee"
+        try {
+            // P23/P27 : un seul chargement, et uniquement si le proprietaire/generation est toujours valide.
+            val before = synchronized(lock) {
+                if (!visionOwnerLocked(w)) {
+                    result = if (w.abandoned) "vision abandonnee (delai)" else "moteur change/arrete avant chargement vision"
+                    false
+                } else true
+            }
+            if (before) {
+                val mmproj = File(app.filesDir, "$MODEL_DIR/models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
+                if (!mmproj.isFile) {
+                    result = "mmproj absent: ${mmproj.absolutePath}"
+                } else if (!waitLocalApiIdle(LOCAL_API_PORT, 5000, w)) {
+                    result = if (w.abandoned) "vision abandonnee (delai)" else "inference en cours: chargement vision reporte"
+                } else {
+                    val stillOwner = synchronized(lock) { visionOwnerLocked(w) }
+                    if (!stillOwner) {
+                        result = "moteur change/arrete avant chargement vision"
+                    } else {
+                        w.started = true
+                        val t0 = System.currentTimeMillis()
+                        val rc = try { w.engine.loadMmproj(mmproj.absolutePath, 4) }
+                        catch (t: Throwable) { Log.e(TAG, "loadMmproj: ${t.message}", t); -1 }
+                        if (rc == 0) {
+                            val accepted = synchronized(lock) {
+                                if (visionOwnerLocked(w)) {
+                                    w.engine.setMinicpmvVersionNative(0)
+                                    visionLoadedGeneration = w.generation
+                                    true
+                                } else false
+                            }
+                            if (accepted) {
+                                result = "vision chargee en ${System.currentTimeMillis() - t0} ms (rc=0)"
+                                Log.i(TAG, "loadMmproj rc=0 en ${System.currentTimeMillis() - t0} ms")
+                            } else {
+                                result = "vision chargee mais moteur change/abandonne"
+                            }
+                        } else {
+                            result = "echec loadMmproj rc=$rc ${runCatching { w.engine.lastErrorNative() }.getOrDefault("")}".trim()
+                            Log.e(TAG, result)
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            result = "erreur vision: ${t.javaClass.simpleName}: ${t.message}"
+        } finally {
+            synchronized(lock) {
+                w.result.set(result)
+                if (visionInFlight === w) visionInFlight = null
+            }
+            w.done.countDown()
         }
     }
 
     /** Charge le projecteur vision a la demande (avant une requete image), sur l'executeur unique. */
     fun ensureVision(context: Context): String {
         val app = context.applicationContext
-        if (visionLoaded) return "vision deja chargee"
-        val done = CountDownLatch(1)
-        val result = AtomicReference("vision non tentee")
+        val w: VisionLoad
         synchronized(lock) {
-            val e = engine
-            if (e == null) return "moteur non charge"
+            if (poisoned) return "empoisonne: chargement vision interdit"
+            val e = engine ?: return "moteur non charge"
             val gen = engineGeneration
-            executor.execute {
-                try {
-                    val stillOwner = synchronized(lock) { engine === e && engineGeneration == gen }
-                    if (!stillOwner) {
-                        result.set("moteur change avant chargement vision")
-                    } else {
-                        val mmproj = File(app.filesDir, "$MODEL_DIR/models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf")
-                        if (!mmproj.isFile) {
-                            result.set("mmproj absent: ${mmproj.absolutePath}")
-                        } else {
-                            val t0 = System.currentTimeMillis()
-                            val rc = try { e.loadMmproj(mmproj.absolutePath, 4) } catch (t: Throwable) { Log.e(TAG, "loadMmproj: ${t.message}", t); -1 }
-                            if (rc == 0) {
-                                e.setMinicpmvVersionNative(0)
-                                visionLoaded = true
-                                result.set("vision chargee en ${System.currentTimeMillis() - t0} ms (rc=0)")
-                                Log.i(TAG, "loadMmproj rc=0 en ${System.currentTimeMillis() - t0} ms")
-                            } else {
-                                result.set("echec loadMmproj rc=$rc ${runCatching { e.lastErrorNative() }.getOrDefault("")}".trim())
-                                Log.e(TAG, result.get())
-                            }
-                        }
-                    }
-                } catch (t: Throwable) {
-                    result.set("erreur vision: ${t.javaClass.simpleName}: ${t.message}")
-                } finally {
-                    done.countDown()
-                }
+            if (visionLoadedGeneration == gen && gen >= 0) return "vision deja chargee"
+            val existing = visionInFlight
+            if (existing != null && existing.engine === e && existing.generation == gen) {
+                w = existing
+            } else {
+                w = VisionLoad(e, gen)
+                visionInFlight = w
+                executor.execute { runVisionLoad(app, w) }
             }
         }
         return try {
-            if (done.await(40, TimeUnit.SECONDS)) result.get() else "delai chargement vision depasse"
+            if (w.done.await(40, TimeUnit.SECONDS)) w.result.get()
+            else {
+                w.abandoned = true
+                "delai chargement vision depasse"
+            }
         } catch (ie: InterruptedException) {
             Thread.currentThread().interrupt()
+            w.abandoned = true
             "interrompu"
         }
     }
 
-    /** Demande l'arrêt ; renvoie le latch de fin de nettoyage (pour stopAndWait). */
-    private fun requestStopLocked(): CountDownLatch {
+    /** Demande l'arrêt ; renvoie le résultat propre à cette demande (latch + rapport). */
+    private fun requestStopLocked(): StopResult {
         stopRequested = true
         generation += 1
         val stopGen = generation
         started = false
-        state = "arrêt demandé"
-        lastCleanupReport = ""
-        val latch = CountDownLatch(1)
-        cleanupLatch = latch
+        if (!poisoned) state = "arrêt demandé"
+        val sr = StopResult(CountDownLatch(1), AtomicReference(""))
+        currentStop = sr
         // Publication sous le même verrou que la décision (ordre FIFO avec start/cancel).
         executor.execute {
             val e: com.mobiinfer.demo.LlamaEngine? = synchronized(lock) {
@@ -247,17 +364,26 @@ object QwenEngineHost {
                 } else null
             }
             val report = if (e != null) cleanupNative(e) else "OK (aucun moteur chargé)"
+            sr.report.set(report)
             synchronized(lock) {
-                lastCleanupReport = report
-                if (generation == stopGen && cleanupLatch === latch) {
-                    state = if (report.startsWith("OK")) "arrêté" else "nettoyage incomplet"
-                    detail = "nettoyage: $report"
+                if (!report.startsWith("OK")) {
+                    poisoned = true
+                    poisonReason = "nettoyage incomplet ($report) - relancer l'application"
+                }
+                if (generation == stopGen && currentStop === sr) {
+                    if (poisoned) {
+                        state = "empoisonne: redemarrage dans ce processus interdit"
+                        detail = poisonReason
+                    } else {
+                        state = "arrêté"
+                        detail = "nettoyage: $report"
+                    }
                     stats = ""
                 }
-                latch.countDown()
+                sr.latch.countDown()
             }
         }
-        return latch
+        return sr
     }
 
     fun stop() {
@@ -266,18 +392,18 @@ object QwenEngineHost {
 
     /** Arrêt synchrone optionnel (route /qwen/stop avec wait_ms) : attend et renvoie le bilan des 3 étapes. */
     fun stopAndWait(timeoutMs: Long): String {
-        val latch = synchronized(lock) { requestStopLocked() }
-        val done = try { latch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) {
+        val sr = synchronized(lock) { requestStopLocked() }
+        val done = try { sr.latch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) {
             Thread.currentThread().interrupt(); false
         }
-        return if (done) "arrêt terminé : ${lastCleanupReport}" else "arrêt en cours (délai ${timeoutMs} ms dépassé)"
+        return if (done) "arrêt terminé : ${sr.report.get()}" else "arrêt en cours (délai ${timeoutMs} ms dépassé)"
     }
 
     private fun cancelled(gen: Int): Boolean = stopRequested || generation != gen
 
     private fun cleanupNative(e: com.mobiinfer.demo.LlamaEngine): String {
         val errors = mutableListOf<String>()
-        visionLoaded = false
+        visionLoadedGeneration = -1
         try { e.stopLocalApiNative() } catch (t: Throwable) { errors += "stopLocalApi=${t.javaClass.simpleName}:${t.message}" }
         // Cycle officiel de rechargement : stopLocalApi + unload -> état Initialized ; le backend
         // et l'instance LlamaEngine sont conservés pour un load ultérieur dans le même processus.
@@ -304,6 +430,7 @@ object QwenEngineHost {
         val e = synchronized(lock) { engine }
         val o = JSONObject()
         o.put("engine_loaded", e != null)
+        o.put("vision_loaded", synchronized(lock) { visionLoadedGeneration == engineGeneration && engineGeneration >= 0 })
         o.put("generation", generation)
         if (e == null) return o.toString()
         o.put("moe_stats", runCatching { e.nativeMoeStats() }.getOrNull() ?: JSONObject.NULL)
@@ -432,6 +559,14 @@ object QwenEngineHost {
     }
 
     private fun load(context: Context, gen: Int) {
+        synchronized(lock) {
+            if (poisoned) {
+                state = "empoisonne: redemarrage dans ce processus interdit"
+                detail = poisonReason
+                started = false
+                return
+            }
+        }
         val root = File(context.filesDir, MODEL_DIR)
         val model = File(root, "models/qwen4-les-hexagon.gguf")
         val experts = File(root, "experts-htp-tiled")
@@ -454,9 +589,9 @@ object QwenEngineHost {
 
         var e: com.mobiinfer.demo.LlamaEngine? = null
         var success = false
-        // Un echec apres un chargement deja reussi dans ce processus est un reload chaud rate :
-        // on passe en POISONED (interdiction de recharger, seul un redemarrage du processus repart).
-        val reloadAttempt = cachedEngine != null && cachedInitDone
+        // BUG-04 : seul un chargement COMPLET (generation de controle OK) rend un reload ulterieur
+        // "chaud" ; une simple init backend ne suffit pas.
+        val reloadAttempt = hasSuccessfulLoad
         try {
             state = "chargement bibliothèques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
@@ -466,6 +601,9 @@ object QwenEngineHost {
             synchronized(lock) {
                 engine = eng
                 engineGeneration = gen
+                visionLoadedGeneration = -1
+                visionInFlight?.abandoned = true
+                visionInFlight = null
             }
 
             configureHandoffTrace(context)
@@ -497,13 +635,17 @@ object QwenEngineHost {
             // HEXORA_NO_DRAFT=1 permet de desactiver le draft/speculatif (experimental ;
             // le chemin sans draft du runtime peut bloquer le prefill, donc desactive par defaut).
             val noDraft = System.getenv("HEXORA_NO_DRAFT") ?: "0"
-            // Seuil de confiance du draft DFlash2 : 0.80 filtre les propositions peu fiables
-            // et ameliore le debit utile (~15-16 tok/s au lieu de 10-13 avec le seuil 0).
-            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN") ?: "0.80"
+            // Seuil issu du balayage complet 3 repetitions (docs/20) : 0.90 meilleur compromis
+            // debit median (11.36 / 15.87 tok/s) et demarrages 3/3. Surchargeable par HEXORA_DRAFT_P_MIN.
+            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN") ?: "0.90"
             try {
                 android.system.Os.setenv("HEXORA_NO_DRAFT", noDraft, true)
-                android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true)
-            } catch (_: Throwable) {}
+                if (draftPMin.isNotEmpty()) android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true)
+            } catch (t: Throwable) {
+                // P28 : ne jamais ignorer silencieusement un echec de configuration native.
+                Log.e(TAG, "Os.setenv configuration draft: ${t.javaClass.simpleName}: ${t.message}")
+                detail = "avertissement config env: ${t.message}"
+            }
             val t0 = System.currentTimeMillis()
             val rc = eng.load(model.absolutePath, experts.absolutePath, MEMORY_BUDGET_MB, CONTEXT_SIZE)
             if (rc != 0) {
@@ -516,7 +658,7 @@ object QwenEngineHost {
 
             // Projecteur vision charge paresseusement (POST /qwen/vision/ensure) : le charger
             // a chaque demarrage (~467 Mo) augmente la pression memoire et reduit le cache experts.
-            visionLoaded = false
+            synchronized(lock) { visionLoadedGeneration = -1 }
             if (cancelled(gen)) return
 
             state = "préparation"
@@ -531,7 +673,9 @@ object QwenEngineHost {
             if (cancelled(gen)) return
 
             state = "démarrage API locale"
-            val port = eng.startLocalApiWithHostNative("127.0.0.1", LOCAL_API_PORT, "")
+            // API locale protegee par une cle par processus (pas d'acces anonyme sur loopback).
+            val apiKey = ensureLocalApiKey(context)
+            val port = eng.startLocalApiWithHostNative("127.0.0.1", LOCAL_API_PORT, apiKey)
             if (port > 0 && !cancelled(gen)) {
                 val apiPort = runCatching { eng.localApiPortNative() }.getOrDefault(-1)
                 val bindHost = runCatching { eng.localApiBindHostNative() }.getOrDefault("?")
@@ -555,6 +699,7 @@ object QwenEngineHost {
                         Log.e(TAG, state)
                     } else {
                         success = true
+                        hasSuccessfulLoad = true
                         state = "prêt (port $port, génération de contrôle OK)"
                         Log.i(TAG, "Qwen4 prêt sur http://127.0.0.1:$port/v1")
                     }
@@ -571,6 +716,9 @@ object QwenEngineHost {
             if (!success) {
                 val cur = e ?: engine
                 val cleanup = if (cur != null) cleanupNative(cur) else ""
+                // BUG-03 : une annulation volontaire (stop/remplacement de generation) n'est pas
+                // un echec fatal et ne doit pas empoisonner le moteur si le nettoyage reussit.
+                val intentionalCancel = stopRequested || generation != gen
                 synchronized(lock) {
                     if (engine === cur) {
                         engine = null
@@ -578,13 +726,18 @@ object QwenEngineHost {
                     }
                     if (generation == gen) {
                         started = false
-                        if (state.startsWith("prêt")) state = "arrêté"
+                        if (!poisoned && state.startsWith("prêt")) state = "arrêté"
                     }
-                    if (reloadAttempt || cleanup.startsWith("ERREURS")) {
+                    if ((reloadAttempt && !intentionalCancel) || cleanup.startsWith("ERREURS")) {
                         poisoned = true
-                        poisonReason = "reload same-process echoue ($state ; nettoyage=$cleanup) - relancer l'application"
-                        state = "empoisonne: reload same-process echoue (redemarrer l'application)"
+                        poisonReason = if (reloadAttempt && !intentionalCancel)
+                            "reload same-process echoue ($state ; nettoyage=$cleanup) - relancer l'application"
+                        else "nettoyage incomplet ($cleanup) - relancer l'application"
+                        state = "empoisonne: redemarrage dans ce processus interdit"
+                        detail = poisonReason
                         Log.e(TAG, "POISONED: $poisonReason")
+                    } else if (intentionalCancel && state.startsWith("prêt")) {
+                        state = "arrêté"
                     }
                 }
             }

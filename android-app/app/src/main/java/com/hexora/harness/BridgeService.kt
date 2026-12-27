@@ -504,6 +504,8 @@ class BridgeService : Service() {
             c.connectTimeout = 5000
             c.readTimeout = 180000
             c.setRequestProperty("Content-Type", "application/json")
+            val qwenKey = QwenEngineHost.currentLocalApiKey()
+            if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
             val t0 = System.nanoTime()
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
@@ -1362,6 +1364,7 @@ class BridgeService : Service() {
                         append("export PORT=4317 HOST=127.0.0.1\n")
                         append("export HOME='${runtimeDir.absolutePath}' TMPDIR='${runtimeDir.absolutePath}'\n")
                         append("export HEXORA_MODELS_DIR='${File(filesDir, "models").absolutePath}'\n")
+                        append("export HEXORA_QWEN_KEY_FILE='${File(filesDir, "backend/qwen_api.key").absolutePath}'\n")
                         append("export NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken'\n")
                         // exec : le PID ecrit dans backend.pid est celui de Node (kill fiable au redemarrage).
                         append("exec '${nodeBin.absolutePath}' './server.mjs'\n")

@@ -78,6 +78,7 @@ node --test
 - `docs/17-RAPPORT-UNIQUE-QWEN4-SNAPDRAGON-HEXORA.md` — lecture du rapport unique v2 (cadre des cibles non mesurées, cycle de vie/scratch/TOP8, checkpoints de mission, limites UFS/zero-copy et Security Scout).
 - `docs/18-NOUVEAU-DOCUMENT8-HX41-POISON.md` — HX41 : `CPU#ffn_moe_topk-0#0` déclaré I32 (type 26) mais contenant 8 float32 négatifs (-3.39 à -2.12) après reload ; état `POISONED` du moteur (interdiction de recharger dans le même processus après échec) ; correction `HTP_STATUS_OK=1`.
 - `docs/19-DEBIT-QWEN4-CORRECTIONS.md` — débit Qwen4 : spam HX40 RECOVER coupé, mmproj vision chargé à la demande, seuil draft `HEXORA_DRAFT_P_MIN=0.80`, timeout contrôle 30 s ; mesures 10–11,4 tok/s premier prompt court / 15,45 tok/s soutenu ; expériences sans draft rejetées.
+- `docs/20-GPU-ADRENO-ION-PMIN-CORRECTIONS.md` — audit GPU Adreno (capacités seules), ION/thermique mesurés, sweep `p_min` 3 répétitions (0.90 retenu : 11,36 / 15,87 tok/s, 3/3), corrections 9.md (POISONED, auth API locale 8080, vision concurrente par génération, check HX40), sonde GPU et scripts bench/mémoire.
 
 ## Licence / clean-room
 
