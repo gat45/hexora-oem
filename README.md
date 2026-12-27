@@ -84,6 +84,7 @@ node --test
 - `docs/23-GOUVERNEUR-THERMIQUE-PROCESSUS-QWEN-ALLOCATEUR.md` — gouverneur thermique récupéré/corrigé (unités µs, `read_gpu_temp` NA, politique 0..6, outil `tools/thermal_governor.py`), processus moteur isolé `:qwen` (IPC Messenger, kill/restart testés), allocateur GGML FNV-1a/realloc forcé porté depuis `htp-npu-runtime`/`ab-wt`, résultats OpenCL ADD/MUL_MAT.
 - `docs/24-RISQUES-P53-P66-MEMOIRE-JZ.md` — registre P53–P66 (empreinte, fences DSP, cache compilé, IPC, mappings, IOVA, oracle), références JZ/Qualcomm/PR #32144 et campagnes mémoire multi-session ; marqueur `qwen_no_restart` pour les tests HX40.
 - `docs/25-TEST-HX40-ALLOCATEUR-ECHEC-EPOCH1.md` — build natif, SHA-256/ABI, test HX40 avec allocateur FNV (mismatch `model.input_embed` → realloc forcé → HX40 dès epoch 1), retour baseline et délai de libération FastRPC/DSP.
+- `docs/26-VALIDATION-ALLOCATEUR-INFERENCE-ECHEC.md` — validation inférence réelle de l'allocateur FNV : faux positifs batch (`input_embed`, `linear_attn_qkv_mixed-0`) puis mismatch `ffn_moe_gate-39` → realloc forcé → HX40 epoch 1 ; nécessité de stabiliser l'identité et d'invalider les caches HTP.
 
 ## Licence / clean-room
 
