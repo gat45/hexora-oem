@@ -99,6 +99,7 @@ node --test
 - `docs/38-OPENCL-BUILD-FORK-ETAPE.md` — build du backend `libggml-opencl.so` du fork réussi (GGML_OPENCL=ON, correctif ABI get_alloc_size), module non encore chargé par `:qwen` ; tests d'inférence mixte à suivre.
 - `docs/39-OPENCL-CHARGE-DANS-QWEN.md` — `libggml-opencl.so` exporte `ggml_backend_init` et est réellement chargé dans `:qwen` (Backend count 3, GPUOpenCL Adreno 840 7556 MiB) ; inférence encore HTP par défaut.
 - `docs/40-HX44-OPENCL-Q40-TUILED-HOST-TESTS.md` — HX44 Q4_0 tuilé lu directement par OpenCL : tests hôte **2/2 PASS** (3072 tuiles, gate/up 512, down 2048 ; mock CL quarantaine) ; pas encore branché dans `:qwen`.
+- `docs/41-HX39-SONDE-OPENCL-OPTIONNELLE-QWEN.md` — HX39 validé : `HEXORA_OPENCL=0` → opencl=off ; `=1` → Adreno 840 énuméré, `routed=0`, Backend count reste 2 (pas d'enregistrement global).
 
 ## Licence / clean-room
 
