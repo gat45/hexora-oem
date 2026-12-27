@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import com.google.mlkit.genai.prompt.Generation
 import com.google.mlkit.genai.prompt.java.GenerativeModelFutures
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -59,6 +60,11 @@ class BridgeService : Service() {
     @Volatile private var ttsReady = false
     private val ttsInitLatch = CountDownLatch(1)
     private var authToken: String = ""
+    @Volatile private var rootAuthorized: Boolean? = null
+    @Volatile private var listenActive = false
+    @Volatile private var listenLatch: CountDownLatch? = null
+    @Volatile private var listenResult: AtomicReference<String>? = null
+    @Volatile private var activeRecognizer: SpeechRecognizer? = null
 
     companion object {
         const val PORT = 8790
@@ -100,6 +106,9 @@ class BridgeService : Service() {
             }
         } catch (_: Exception) { ttsInitLatch.countDown() }
         startServer()
+        Thread({
+            try { rootAuthorized = rootExec("id -u", 5000).trim() == "0" } catch (_: Exception) { rootAuthorized = false }
+        }, "hexora-root-probe").start()
         ensureBackend()
         try { QwenEngineHost.ensureStarted(applicationContext) } catch (t: Throwable) {
             Log.e(TAG, "qwen engine: ${t.message}")
@@ -189,6 +198,9 @@ class BridgeService : Service() {
                 out.write(msg); out.flush(); return
             }
             val bodyBytes = BridgeIO.readExact(input, contentLength ?: 0)
+            // Toute action POST/PUT/PATCH exige un objet JSON explicite : pas de corps vide
+            // silencieusement converti en {} qui déclencherait des valeurs par défaut.
+            if (method in setOf("POST", "PUT", "PATCH") && bodyBytes.isEmpty()) throw BridgeIO.ProtocolError(400)
             val body = String(bodyBytes, Charsets.UTF_8)
             val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { throw BridgeIO.ProtocolError(400) }
 
@@ -212,31 +224,54 @@ class BridgeService : Service() {
                     type = "application/json"
                     val aicorePackage = try { packageManager.getPackageInfo("com.google.android.aicore", 0); true } catch (_: Exception) { false }
                     val rootBinary = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").any { File(it).exists() }
-                    text = "{\"ok\":true,\"service\":\"hexora-bridge\",\"aicore\":$aicorePackage,\"root\":$rootBinary}"
+                    val o = JSONObject()
+                        .put("ok", true).put("service", "hexora-bridge")
+                        .put("aicore", aicorePackage).put("aicorePackage", aicorePackage)
+                        .put("aicoreAvailable", if (aicorePackage) "unknown" else "unavailable")
+                        .put("root", rootBinary).put("rootBinary", rootBinary)
+                        .put("rootAuthorized", rootAuthorized ?: JSONObject.NULL)
+                    text = o.toString()
                 }
                 method == "GET" && path == "/qwen/status" -> text = QwenEngineHost.status()
+                method == "POST" && path == "/qwen/start" -> {
+                    QwenEngineHost.ensureStarted(applicationContext)
+                    text = "démarrage demandé\n" + QwenEngineHost.status()
+                }
+                method == "POST" && path == "/qwen/stop" -> {
+                    QwenEngineHost.stop()
+                    text = "arrêt demandé"
+                }
+                method == "POST" && path == "/qwen/cancel" -> {
+                    QwenEngineHost.cancelGeneration()
+                    text = "annulation de génération demandée"
+                }
+                method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
+                method == "GET" && path == "/ui/observe" -> text = observeUi().toString()
+                method == "POST" && path == "/ui/act" -> text = uiAct(args)
                 method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
-                method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(args.optString("prompt", ""))
-                method == "POST" && path == "/aicore/summarize" -> text = aiCoreGenerate("Résume en français en 3 points maximum le texte suivant. Réponds uniquement par le résumé, sans préambule :\n\n" + args.optString("text", ""))
-                method == "POST" && path == "/aicore/proofread" -> text = aiCoreGenerate("Corrige l'orthographe et la grammaire de ce texte français sans le réécrire ni commenter. Réponds uniquement par le texte corrigé :\n\n" + args.optString("text", ""))
-                method == "POST" && path == "/aicore/rewrite" -> text = aiCoreGenerate("Reformule ce texte français sans changer le sens ni les faits. Réponds uniquement par le texte reformulé :\n\n" + args.optString("text", ""))
+                method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(requiredString(args, "prompt"))
+                method == "POST" && path == "/aicore/summarize" -> text = aiCoreGenerate("Résume en français en 3 points maximum le texte suivant. Réponds uniquement par le résumé, sans préambule :\n\n" + requiredString(args, "text"))
+                method == "POST" && path == "/aicore/proofread" -> text = aiCoreGenerate("Corrige l'orthographe et la grammaire de ce texte français sans le réécrire ni commenter. Réponds uniquement par le texte corrigé :\n\n" + requiredString(args, "text"))
+                method == "POST" && path == "/aicore/rewrite" -> text = aiCoreGenerate("Reformule ce texte français sans changer le sens ni les faits. Réponds uniquement par le texte reformulé :\n\n" + requiredString(args, "text"))
                 method == "GET" && path == "/root/status" -> text = rootExec("id; getenforce; (magisk -v 2>/dev/null || true)", 8000)
-                method == "POST" && path == "/root/exec" -> text = rootExec(args.optString("cmd", ""), 20000)
-                method == "POST" && path == "/root/write" -> text = rootWrite(args.optString("path", ""), args.optString("contentBase64", ""))
-                method == "POST" && path == "/oem/speak" -> text = oemSpeak(args.optString("text", ""))
+                method == "POST" && path == "/root/exec" -> text = rootExec(requiredString(args, "cmd"), 20000)
+                method == "POST" && path == "/root/write" -> text = rootWrite(requiredString(args, "path"), args.optString("contentBase64", ""))
+                method == "POST" && path == "/oem/speak" -> text = oemSpeak(requiredString(args, "text"))
+                method == "POST" && path == "/oem/speak/stop" -> { tts?.stop(); text = "Arrêt TTS demandé." }
                 method == "GET" && path == "/oem/thermal" -> text = oemThermal()
                 method == "POST" && path == "/oem/vibrate" -> text = oemVibrate(args.optLong("ms", 400))
-                method == "POST" && path == "/oem/notify" -> text = oemNotify(args.optString("title", "Hexora"), args.optString("text", ""))
-                method == "POST" && path == "/oem/open_app" -> text = oemOpenApp(args.optString("package", ""))
-                method == "POST" && path == "/oem/getprop" -> text = oemGetprop(args.optString("key", ""))
-                method == "POST" && path == "/ocr" -> text = ocrImage(args.optString("imageBase64", ""))
+                method == "POST" && path == "/oem/notify" -> text = oemNotify(args.optString("title", "Hexora"), requiredString(args, "text", allowBlank = true))
+                method == "POST" && path == "/oem/open_app" -> text = oemOpenApp(requiredString(args, "package"))
+                method == "POST" && path == "/oem/getprop" -> text = oemGetprop(requiredString(args, "key"))
+                method == "POST" && path == "/ocr" -> text = ocrImage(requiredString(args, "imageBase64"))
                 method == "GET" && path == "/aiunit/status" -> text = aiunitStatus()
-                method == "POST" && path == "/aiunit/translate" -> text = OemTranslate.request(this, args.optString("text", ""))
+                method == "POST" && path == "/aiunit/translate" -> text = OemTranslate.request(this, requiredString(args, "text"))
                 method == "POST" && path == "/oem/listen" -> text = oemListen(args.optLong("timeout_ms", 12000), args.optString("language", "fr-FR"))
-                method == "POST" && path == "/oem/boost" -> text = oemBoost(args.optBoolean("enable", true))
-                method == "POST" && path == "/oem/overlay" -> text = oemOverlay(args.optBoolean("enable", true))
+                method == "POST" && path == "/oem/listen/cancel" -> { cancelListen(); text = "Annulation STT demandée." }
+                method == "POST" && path == "/oem/boost" -> text = oemBoost(requireBool(args, "enable"))
+                method == "POST" && path == "/oem/overlay" -> text = oemOverlay(requireBool(args, "enable"))
                 (method == "GET" || method == "POST") && path == "/oem/clipboard/get" -> text = oemClipboardGet()
-                method == "POST" && path == "/oem/clipboard/set" -> text = oemClipboardSet(args.optString("text", ""))
+                method == "POST" && path == "/oem/clipboard/set" -> text = oemClipboardSet(requiredString(args, "text", allowBlank = true))
                 else -> { status = "404 Not Found"; text = "endpoint inconnu" }
             }
             val bytes = text.toByteArray(Charsets.UTF_8)
@@ -259,6 +294,220 @@ class BridgeService : Service() {
             Log.e(TAG, "handle: ${e.message}")
         } finally {
             try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun requiredString(args: JSONObject, key: String, allowBlank: Boolean = false): String {
+        if (!args.has(key) || args.isNull(key)) throw BridgeIO.ProtocolError(400)
+        val v = args.opt(key)
+        if (v !is String) throw BridgeIO.ProtocolError(400)
+        if (!allowBlank && v.isBlank()) throw BridgeIO.ProtocolError(400)
+        return v
+    }
+
+    private fun requireBool(args: JSONObject, key: String): Boolean {
+        if (!args.has(key) || args.isNull(key)) throw BridgeIO.ProtocolError(400)
+        return when (val v = args.opt(key)) {
+            is Boolean -> v
+            is String -> when (v.trim().lowercase()) {
+                "true" -> true
+                "false" -> false
+                else -> throw BridgeIO.ProtocolError(400)
+            }
+            else -> throw BridgeIO.ProtocolError(400)
+        }
+    }
+
+    // ---------- Boucle d'action Android : observer -> agir une fois -> revérifier ----------
+    private fun focusLine(): String = rootExec(
+        "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2", 4000
+    ).trim()
+
+    private fun observeUi(): JSONObject {
+        val focus = focusLine()
+        val path = "/data/local/tmp/hexora_ui_${System.nanoTime()}.xml"
+        val dump = rootExec("uiautomator dump $path >/dev/null 2>&1; cat $path 2>/dev/null; rm -f $path", 12000)
+        val nodes = JSONArray()
+        var total = 0
+        if (dump.contains("<hierarchy")) {
+            try {
+                val p = org.xmlpull.v1.XmlPullParserFactory.newInstance().newPullParser()
+                p.setInput(java.io.StringReader(dump))
+                var ev = p.eventType
+                while (ev != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                    if (ev == org.xmlpull.v1.XmlPullParser.START_TAG && p.name == "node") {
+                        total++
+                        if (nodes.length() < 200) {
+                            fun a(n: String) = p.getAttributeValue(null, n) ?: ""
+                            val o = JSONObject()
+                            o.put("text", a("text"))
+                            o.put("desc", a("content-desc"))
+                            o.put("id", a("resource-id"))
+                            o.put("cls", a("class"))
+                            o.put("bounds", a("bounds"))
+                            o.put("clickable", a("clickable") == "true")
+                            o.put("enabled", a("enabled") == "true")
+                            nodes.put(o)
+                        }
+                    }
+                    ev = p.next()
+                }
+            } catch (_: Exception) {}
+        }
+        return JSONObject().put("focus", focus).put("nodeCount", total).put("nodes", nodes)
+    }
+
+    private fun boundsCenter(bounds: String): Pair<Int, Int>? {
+        val m = Regex("\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]").find(bounds) ?: return null
+        val v = m.groupValues
+        val x1 = v[1].toIntOrNull() ?: return null
+        val y1 = v[2].toIntOrNull() ?: return null
+        val x2 = v[3].toIntOrNull() ?: return null
+        val y2 = v[4].toIntOrNull() ?: return null
+        return ((x1 + x2) / 2) to ((y1 + y2) / 2)
+    }
+
+    private fun findTarget(obs: JSONObject, key: String, value: String): Triple<Int, Int, String>? {
+        val nodes = obs.optJSONArray("nodes") ?: return null
+        for (i in 0 until nodes.length()) {
+            val o = nodes.optJSONObject(i) ?: continue
+            val v = o.optString(key)
+            if (v.isBlank()) continue
+            if (v == value || (key == "text" && v.contains(value, ignoreCase = true))) {
+                val c = boundsCenter(o.optString("bounds")) ?: continue
+                return Triple(c.first, c.second, o.optString("bounds"))
+            }
+        }
+        return null
+    }
+
+    private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+    private fun uiAct(args: JSONObject): String {
+        val action = requiredString(args, "action").trim().lowercase()
+        val expect = args.optString("expectPackage", "").trim()
+        val before = observeUi()
+        val beforeFocus = before.optString("focus")
+        if (expect.isNotEmpty() && !beforeFocus.contains(expect, ignoreCase = true)) {
+            return JSONObject().put("executed", false).put("reason", "paquet attendu absent du focus")
+                .put("beforeFocus", beforeFocus).toString()
+        }
+        var targetDesc = ""
+        val cmd: String
+        when (action) {
+            "tap" -> {
+                if (!args.has("x") || !args.has("y")) throw BridgeIO.ProtocolError(400)
+                val x = args.optInt("x", Int.MIN_VALUE)
+                val y = args.optInt("y", Int.MIN_VALUE)
+                if (x == Int.MIN_VALUE || y == Int.MIN_VALUE || x < 0 || y < 0) throw BridgeIO.ProtocolError(400)
+                cmd = "input tap $x $y"
+                targetDesc = "x=$x y=$y"
+            }
+            "tap_text", "tap_desc", "tap_id" -> {
+                val key = when (action) { "tap_text" -> "text"; "tap_desc" -> "desc"; else -> "id" }
+                val value = requiredString(args, key)
+                val t = findTarget(before, key, value)
+                    ?: return JSONObject().put("executed", false).put("reason", "cible introuvable: $key=$value")
+                        .put("beforeFocus", beforeFocus).toString()
+                cmd = "input tap ${t.first} ${t.second}"
+                targetDesc = "$key=$value centre=${t.first},${t.second} bounds=${t.third}"
+            }
+            "text" -> {
+                val text = requiredString(args, "text", allowBlank = true)
+                cmd = "input text " + shQuote(text.replace(" ", "%s"))
+                targetDesc = "texte (${text.length} car.)"
+            }
+            "key" -> {
+                val code = requiredString(args, "key")
+                if (!Regex("[A-Z0-9_]+").matches(code)) throw BridgeIO.ProtocolError(400)
+                cmd = "input keyevent $code"
+                targetDesc = "keyevent $code"
+            }
+            else -> throw BridgeIO.ProtocolError(400)
+        }
+        val out = rootExec(cmd, 8000).trim()
+        Thread.sleep(600)
+        val after = observeUi()
+        val executed = !out.startsWith("Erreur") && !out.contains("timeout", ignoreCase = true)
+        return JSONObject().put("executed", executed).put("action", action).put("target", targetDesc)
+            .put("out", out.take(200)).put("beforeFocus", beforeFocus)
+            .put("afterFocus", after.optString("focus")).put("afterNodes", after.optInt("nodeCount")).toString()
+    }
+
+    // ---------- Mesure complète Qwen4 (TTFT / décodage / jetons / fin) via l'API locale ----------
+    private fun qwenComplete(args: JSONObject): String {
+        val prompt = requiredString(args, "prompt")
+        val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 512)
+        val temperature = args.optDouble("temperature", 0.6).toFloat().coerceIn(0.0f, 2.0f)
+        try {
+            val body = JSONObject()
+                .put("model", "qwen4-les-hexagon.gguf")
+                .put("stream", true)
+                .put("stream_options", JSONObject().put("include_usage", true))
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+                .put("max_tokens", maxTokens)
+                .put("temperature", temperature)
+                .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+            val conn = java.net.URL("http://127.0.0.1:8080/v1/chat/completions").openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 5000
+            conn.readTimeout = 180000
+            conn.setRequestProperty("Content-Type", "application/json")
+            val t0 = System.nanoTime()
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code != 200) {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.use { r -> r.readText().take(300) } ?: "" }.getOrDefault("")
+                conn.disconnect()
+                return JSONObject().put("ok", false).put("http", code).put("error", err).toString()
+            }
+            var ttftMs: Long? = null
+            var firstNs = 0L
+            var lastNs = 0L
+            val sb = StringBuilder()
+            var usage: JSONObject? = null
+            var finish = ""
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
+                while (true) {
+                    val line = br.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val payload = line.substring(5).trim()
+                    if (payload == "[DONE]") break
+                    val d = try { JSONObject(payload) } catch (_: Exception) { continue }
+                    val choices = d.optJSONArray("choices")
+                    if (choices != null && choices.length() > 0) {
+                        val ch = choices.optJSONObject(0)
+                        if (ch != null) {
+                            if (!ch.isNull("finish_reason")) finish = ch.optString("finish_reason")
+                            val delta = ch.optJSONObject("delta")
+                            val content = if (delta == null || delta.isNull("content")) "" else delta.optString("content")
+                            if (content.isNotEmpty()) {
+                                val now = System.nanoTime()
+                                if (ttftMs == null) { firstNs = now; ttftMs = (now - t0) / 1_000_000L }
+                                lastNs = now
+                                sb.append(content)
+                            }
+                        }
+                    }
+                    val u = d.optJSONObject("usage")
+                    if (u != null) usage = u
+                }
+            }
+            conn.disconnect()
+            val totalMs = (System.nanoTime() - t0) / 1_000_000L
+            val pt = usage?.optInt("prompt_tokens", -1) ?: -1
+            val ct = usage?.optInt("completion_tokens", -1) ?: -1
+            val decodeMs = if (ttftMs != null && lastNs > firstNs) (lastNs - firstNs) / 1_000_000L else 0L
+            val decodeTps = if (decodeMs > 0 && ct > 0) ct * 1000.0 / decodeMs else 0.0
+            val prefillTps = if (ttftMs != null && ttftMs > 0 && pt > 0) pt * 1000.0 / ttftMs else 0.0
+            return JSONObject().put("ok", true).put("text", sb.toString())
+                .put("finish_reason", finish).put("prompt_tokens", pt).put("completion_tokens", ct)
+                .put("ttft_ms", ttftMs ?: JSONObject.NULL).put("decode_ms", decodeMs).put("total_ms", totalMs)
+                .put("prefill_tps", Math.round(prefillTps * 100) / 100.0)
+                .put("decode_tps", Math.round(decodeTps * 100) / 100.0).toString()
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", "${e.javaClass.simpleName}: ${e.message}").toString()
         }
     }
 
@@ -404,8 +653,14 @@ class BridgeService : Service() {
             .setContentText(text)
             .setAutoCancel(true)
             .build()
-        nm.notify(1001, n)
-        return "Notification postee : $title"
+        return try {
+            nm.notify(1001, n)
+            val observed = try {
+                nm.activeNotifications?.any { it.id == 1001 && it.packageName == packageName } == true
+            } catch (_: Exception) { false }
+            if (observed) "Notification postee et observee (id 1001) : $title"
+            else "Notification demandee (id 1001), presence non confirmee par NotificationManager : $title"
+        } catch (e: Exception) { "Erreur notification : ${e.message}" }
     }
 
     private fun oemOpenApp(pkg: String): String {
@@ -415,7 +670,13 @@ class BridgeService : Service() {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             startActivity(intent)
-            "Application lancee : $clean"
+            var observed = false
+            for (i in 0 until 6) {
+                Thread.sleep(250)
+                if (focusLine().contains(clean, ignoreCase = true)) { observed = true; break }
+            }
+            if (observed) "Application lancee et observee au premier plan : $clean"
+            else "Demande de lancement acceptee pour $clean, premier plan non confirme (etat inconnu)."
         } catch (e: Exception) { "Erreur lancement : ${e.message}" }
     }
 
@@ -430,7 +691,12 @@ class BridgeService : Service() {
     private fun oemOverlay(enable: Boolean): String {
         if (!enable) {
             stopService(Intent(this, OverlayService::class.java))
-            return "Bouton flottant desactive."
+            for (i in 0 until 5) {
+                if (!OverlayService.active) break
+                Thread.sleep(200)
+            }
+            return if (!OverlayService.active) "Bouton flottant desactive (service arrete)."
+            else "Arret du bouton flottant demande, service encore actif (etat non confirme)."
         }
         if (!android.provider.Settings.canDrawOverlays(this)) {
             try {
@@ -442,7 +708,13 @@ class BridgeService : Service() {
         }
         return try {
             startForegroundService(Intent(this, OverlayService::class.java))
-            "Bouton flottant actif (orbe Hexora deplacable, clic = ouvrir l'app)."
+            var observed = false
+            for (i in 0 until 10) {
+                Thread.sleep(200)
+                if (OverlayService.active) { observed = true; break }
+            }
+            if (observed) "Bouton flottant actif et observe (orbe Hexora deplacable, clic = ouvrir l'app)."
+            else "Demarrage du bouton flottant demande, orbe non observee (etat inconnu)."
         } catch (e: Exception) {
             "Erreur bouton flottant : ${e.message}"
         }
@@ -470,19 +742,34 @@ class BridgeService : Service() {
     }
 
     // ---------- STT natif (SpeechRecognizer) + boost performance ----------
+    private fun cancelListen() {
+        listenResult?.set("Écoute annulée")
+        listenLatch?.countDown()
+        Handler(Looper.getMainLooper()).post {
+            activeRecognizer?.let { sr -> runCatching { sr.cancel() } }
+        }
+    }
+
     private fun oemListen(timeoutMs: Long, language: String): String {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return "Permission micro refusee (accorde RECORD_AUDIO a Hexora Harness)"
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return "Reconnaissance vocale indisponible sur cet appareil"
+        synchronized(speechLock) {
+            if (listenActive) return "Une écoute est déjà en cours (utiliser /oem/listen/cancel)"
+            listenActive = true
+        }
         val latch = CountDownLatch(1)
         val result = AtomicReference("")
+        listenLatch = latch
+        listenResult = result
         val handler = Handler(Looper.getMainLooper())
         val active = AtomicReference<SpeechRecognizer?>(null)
         val start = Runnable {
             try {
                 val sr = SpeechRecognizer.createSpeechRecognizer(this)
                 active.set(sr)
+                activeRecognizer = sr
                 sr.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -511,13 +798,20 @@ class BridgeService : Service() {
                 latch.countDown()
             }
         }
-        if (!handler.post(start)) return "Service vocal indisponible"
+        if (!handler.post(start)) {
+            synchronized(speechLock) { listenActive = false }
+            if (listenLatch === latch) { listenLatch = null; listenResult = null }
+            return "Service vocal indisponible"
+        }
         try {
             latch.await(timeoutMs.coerceIn(2000, 30000), TimeUnit.MILLISECONDS)
         } finally {
+            listenActive = false
+            if (listenLatch === latch) { listenLatch = null; listenResult = null }
             handler.removeCallbacks(start)
             handler.post {
                 active.getAndSet(null)?.let { recognizer ->
+                    activeRecognizer = null
                     runCatching { recognizer.cancel() }
                     runCatching { recognizer.destroy() }
                 }
@@ -529,25 +823,38 @@ class BridgeService : Service() {
 
     private fun oemBoost(enable: Boolean): String {
         val flag = if (enable) "true" else "false"
-        val out = rootExec("cmd power set-fixed-performance-mode-enabled $flag 2>&1", 6000)
-        val state = if (enable) "active" else "desactive"
-        return "Mode performance fixe $state (cmd power set-fixed-performance-mode-enabled $flag).${if (out.isNotBlank()) " $out" else ""}"
+        val out = rootExec("cmd power set-fixed-performance-mode-enabled $flag 2>&1", 6000).trim()
+        val failed = out.startsWith("Erreur") || out.contains("timeout", ignoreCase = true) ||
+            out.contains("Exception", ignoreCase = true) || out.contains("not found", ignoreCase = true)
+        return if (failed) {
+            "Échec boost performance (demande $flag non appliquée) : ${out.take(200)}"
+        } else {
+            "Commande boost performance transmise (demande $flag). Effet non relu par PowerManager (état non vérifié) ; sortie: ${out.ifBlank { "(vide)" }.take(160)}"
+        }
     }
 
     // ---------- AI Unit / traduction OEM (sans OP15 Toolkit) ----------
     private fun aiunitStatus(): String {
-        return try {
-            val pi = packageManager.getPackageInfo("com.oplus.aiunit", 0)
-            val v = if (android.os.Build.VERSION.SDK_INT >= 28) pi.versionName else pi.versionName
-            val perms = try {
-                packageManager.getPackageInfo("com.oplus.aiunit", android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions?.size ?: 0
-            } catch (_: Exception) { 0 }
-            "com.oplus.aiunit installe (version $v, $perms permissions declarees). " +
-                "Traduction OEM disponible via com.coloros.translate (pont natif Hexora). " +
-                "Appel Binder generique AI Unit non implemente dans le pont natif."
+        val aiunit = try {
+            val pi = packageManager.getPackageInfo("com.oplus.aiunit", android.content.pm.PackageManager.GET_PERMISSIONS)
+            val perms = pi.requestedPermissions?.size ?: 0
+            "com.oplus.aiunit installe (version ${pi.versionName}, $perms permissions declarees)"
         } catch (e: Exception) {
-            "com.oplus.aiunit non installe sur cet appareil (${e.message})"
+            "com.oplus.aiunit non installe"
         }
+        val translatePkg = try {
+            val pi = packageManager.getPackageInfo("com.coloros.translate", 0)
+            "com.coloros.translate installe (version ${pi.versionName})"
+        } catch (e: Exception) {
+            "com.coloros.translate non installe"
+        }
+        val resolver = try {
+            val i = Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain").setPackage("com.coloros.translate")
+            packageManager.resolveActivity(i, 0) != null
+        } catch (_: Exception) { false }
+        return "$aiunit. $translatePkg. Resolveur ACTION_PROCESS_TEXT=$resolver. " +
+            "Extraction du texte traduit: non implementee (le pont ouvre le panneau OEM, ne recupere pas la traduction). " +
+            "Appel Binder generique AI Unit non implemente dans le pont natif."
     }
 
     // ---------- OCR on-device (ML Kit Text Recognition, sans OP15) ----------

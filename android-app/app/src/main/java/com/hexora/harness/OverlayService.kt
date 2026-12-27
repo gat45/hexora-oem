@@ -18,6 +18,10 @@ import kotlin.math.abs
 
 /** Bouton flottant (overlay) Hexora Harness : orbe cyan deplacable, clic = ouvre l'app. */
 class OverlayService : Service() {
+    companion object {
+        @Volatile var active: Boolean = false
+    }
+
     private lateinit var wm: WindowManager
     private var orb: TextView? = null
 
@@ -32,6 +36,7 @@ class OverlayService : Service() {
             .build()
         startForeground(3, notif)
         if (!Settings.canDrawOverlays(this)) {
+            active = false
             stopSelf()
             return
         }
@@ -90,7 +95,9 @@ class OverlayService : Service() {
         try {
             wm.addView(tv, p)
             orb = tv
+            active = true
         } catch (_: Exception) {
+            active = false
             stopSelf()
         }
     }
@@ -100,6 +107,7 @@ class OverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        active = false
         orb?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         orb = null
         super.onDestroy()

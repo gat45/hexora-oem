@@ -25,7 +25,8 @@ class TranslateProxyActivity : Activity() {
             .setPackage("com.coloros.translate")
         try {
             startActivity(i)
-            OemTranslate.complete(reqId, "Écran de traduction OEM ColorOS ouvert avec le texte : le résultat s'affiche dans le panneau de traduction.")
+            // Ne jamais presenter l'ouverture du panneau comme une traduction extraite.
+            OemTranslate.complete(reqId, "Panneau de traduction OEM ColorOS ouvert avec le texte. Traduction non extraite par le pont (aucun texte traduit retourné).")
         } catch (e: Exception) {
             OemTranslate.complete(reqId, "Traducteur OEM ColorOS indisponible : ${e.message}")
         }
