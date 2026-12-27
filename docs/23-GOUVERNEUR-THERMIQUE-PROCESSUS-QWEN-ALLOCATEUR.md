@@ -103,9 +103,23 @@ ggml_gallocr_needs_realloc: plan/identity mismatch at node 1 (x6):
 
 Le mismatch est bien détecté et le realloc forcé évite le chevauchement
 (`m0 != m1`) ; l'assertion du vieux test suppose encore l'ancien comportement
-(log-only laissant le chevauchement) et doit être adaptée dans le fork. La
-recompilation native du fork avec le correctif est lancée ; le test `test-alloc`
-du fork reste à mettre à jour/compiler.
+(log-only laissant le chevauchement).
+
+Test adapté et ajouté dans le fork (`tests/test-alloc.cpp`, commit `d54424c6`
+sur `fix/hx40-allocation-lifetime`), compilé avec le NDK r27 (clang++ arm64) et
+exécuté sur CPH2747 avec les bibliothèques du fork :
+
+```
+test_adversarial_topology_change: ggml_gallocr_needs_realloc:
+  plan/identity mismatch at node 1 (x6): plan signature 19ae14ad8da53d5c,
+  current 239b67d4f4e41851 ... forcing realloc to avoid silent corruption
+  PASSED
+```
+
+Tous les tests `test-alloc` du fork passent (anciens + adverse + non-régression
+graphe identique `debug_mismatch_count == 0`). Le build natif du fork avec ce
+correctif est en cours ; le test de reload HX40 avec ces bibliothèques reste à
+faire.
 
 ## 4. OpenCL Adreno 840 (rappel des mesures)
 
