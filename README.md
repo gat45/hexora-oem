@@ -89,6 +89,7 @@ node --test
 - `docs/28-UFS-BENCHMARK-HISTORIQUE-REJOUE.md` — rejeu du benchmark UFS historique Hexora (`ufs_bench.c`, O_DIRECT) sur le GGUF Qwen4 réel : 2218–2480,6 MiB/s (4 threads, 4 MiB, 4 GiB lus), pas encore 3180 MiB/s.
 - `docs/29-UFS-QWEN4-EXPERTS-4-8-16-LECTEURS.md` — lectures réelles des experts Qwen4 (`layer_000.bin`) à 4/8/16 lecteurs, blocs 4 MiB, O_DIRECT : médianes 2763,5 / 2481,1 / 2765,1 MiB/s, pics jusqu'à 3009,8 MiB/s ; 3,66 GiB/s non atteint.
 - `docs/30-MESURE-IO-REEL-PAR-TOKEN-QWEN4.md` — mesure `/proc/<pid>/io` pendant 48 tokens réels : 116,3 Mo/token `rchar`, 125,6 Mo/token `read_bytes`, 156 lectures/token, 1 717 défauts experts (~2,0× les poids utiles).
+- `docs/31-OPENCL-MUL_MAT_ID-Q4_0-ADREO-840.md` — OpenCL Adreno 840 : `MUL_MAT_ID` Q4_0/F32 **112/112** (n_mats=8, n_used=1/2/4, décalages d'IDs), test synthétique, pas encore d'inférence GPU.
 
 ## Licence / clean-room
 
