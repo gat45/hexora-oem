@@ -100,6 +100,9 @@ class BridgeService : Service() {
         } catch (_: Exception) { ttsInitLatch.countDown() }
         startServer()
         ensureBackend()
+        try { QwenEngineHost.ensureStarted(applicationContext) } catch (t: Throwable) {
+            Log.e(TAG, "qwen engine: ${t.message}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -108,6 +111,7 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         running = false
+        try { QwenEngineHost.stop() } catch (_: Throwable) {}
         try { tts?.shutdown() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
         synchronized(clients) {
@@ -193,6 +197,7 @@ class BridgeService : Service() {
             var text: String
             when {
                 method == "GET" && path == "/health" -> { type = "application/json"; text = "{\"ok\":true,\"service\":\"hexora-bridge\",\"aicore\":true,\"root\":true}" }
+                method == "GET" && path == "/qwen/status" -> text = QwenEngineHost.status()
                 method == "GET" && path == "/aicore/status" -> text = aiCoreStatus()
                 method == "POST" && path == "/aicore/generate" -> text = aiCoreGenerate(args.optString("prompt", ""))
                 method == "POST" && path == "/aicore/summarize" -> text = aiCoreGenerate("Résume en français en 3 points maximum le texte suivant. Réponds uniquement par le résumé, sans préambule :\n\n" + args.optString("text", ""))
@@ -573,6 +578,7 @@ class BridgeService : Service() {
                 if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
                 nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
                 val rt = runtime.absolutePath
+                val modelsDir = File(filesDir, "models").absolutePath
                 val cmd = "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
                     "R=/data/local/tmp/hexora-runtime; " +
                     "rm -rf \$R; mkdir -p \$R/data; " +
@@ -581,6 +587,7 @@ class BridgeService : Service() {
                     "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
                     "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
                     "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
+                    "HEXORA_MODELS_DIR='$modelsDir' " +
                     "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
                     "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null > \$R/backend.log 2>&1 & " +
                     "sleep 2; head -c 300 \$R/backend.log"
