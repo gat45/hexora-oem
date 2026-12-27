@@ -47,8 +47,8 @@ import java.util.concurrent.TimeUnit
  * ou directement une fois le backend embarque dans l'app.
  */
 class BridgeService : Service() {
-    private var server: ServerSocket? = null
-    private var running = false
+    private val listener = BridgeIO.Listener()
+    @Volatile private var running = false
     private val workers = java.util.concurrent.ThreadPoolExecutor(
         4, 16, 60L, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue<Runnable>(128)
     )
@@ -113,7 +113,7 @@ class BridgeService : Service() {
         running = false
         try { QwenEngineHost.stop() } catch (_: Throwable) {}
         try { tts?.shutdown() } catch (_: Exception) {}
-        try { server?.close() } catch (_: Exception) {}
+        listener.close()
         synchronized(clients) {
             for (c in clients) { try { c.close() } catch (_: Exception) {} }
             clients.clear()
@@ -128,11 +128,16 @@ class BridgeService : Service() {
         Thread({
             try {
                 val ss = ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
-                server = ss
+                if (!listener.register(ss)) return@Thread
                 while (running) {
                     val client = try { ss.accept() } catch (_: Exception) { break }
                     try {
                         clients.add(client)
+                        if (!running) {
+                            clients.remove(client)
+                            try { client.close() } catch (_: Exception) {}
+                            break
+                        }
                         workers.execute {
                             try { handle(client) } finally { clients.remove(client) }
                         }
@@ -143,6 +148,9 @@ class BridgeService : Service() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "serveur: ${e.message}")
+            } finally {
+                running = false
+                listener.close()
             }
         }, "hexora-bridge-accept").start()
     }
@@ -158,7 +166,7 @@ class BridgeService : Service() {
             if (first.size < 2) return
             val method = first[0].uppercase()
             val path = first[1].substringBefore('?')
-            var contentLength = 0
+            var contentLength: Int? = null
             var suppliedToken = ""
             for (i in 1 until lines.size) {
                 val idx = lines[i].indexOf(':')
@@ -166,7 +174,10 @@ class BridgeService : Service() {
                 val name = lines[i].substring(0, idx).trim()
                 val value = lines[i].substring(idx + 1).trim()
                 if (name.equals("content-length", true)) {
-                    contentLength = value.toIntOrNull() ?: 0
+                    if (contentLength != null) throw BridgeIO.ProtocolError(400)
+                    contentLength = value.toIntOrNull()?.takeIf { it >= 0 } ?: throw BridgeIO.ProtocolError(400)
+                } else if (name.equals("transfer-encoding", true)) {
+                    throw BridgeIO.ProtocolError(400)
                 } else if (name.equals("x-hexora-token", true)) {
                     suppliedToken = value
                 }
@@ -176,9 +187,9 @@ class BridgeService : Service() {
                 out.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.write(msg); out.flush(); return
             }
-            val bodyBytes = if (contentLength > 0) readN(input, contentLength.coerceAtMost(1_000_000)) else ByteArray(0)
+            val bodyBytes = BridgeIO.readExact(input, contentLength ?: 0)
             val body = String(bodyBytes, Charsets.UTF_8)
-            val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { JSONObject() }
+            val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { throw BridgeIO.ProtocolError(400) }
 
             // Capture ecran PNG brute (miroir /api/screen/frame du backend)
             if (method == "GET" && path == "/screen/frame") {
@@ -227,6 +238,17 @@ class BridgeService : Service() {
             out.write(resp.toByteArray(Charsets.US_ASCII))
             out.write(bytes)
             out.flush()
+        } catch (e: BridgeIO.ProtocolError) {
+            val status = when (e.status) {
+                413 -> "413 Payload Too Large"
+                431 -> "431 Request Header Fields Too Large"
+                else -> "400 Bad Request"
+            }
+            runCatching {
+                socket.getOutputStream().write(
+                    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                )
+            }
         } catch (e: Exception) {
             Log.e(TAG, "handle: ${e.message}")
         } finally {
@@ -249,18 +271,8 @@ class BridgeService : Service() {
             }
             if (state == 4) break
         }
+        if (state != 4) throw BridgeIO.ProtocolError(431)
         return buf.toString("UTF-8").trimEnd()
-    }
-
-    private fun readN(input: BufferedInputStream, n: Int): ByteArray {
-        val out = ByteArray(n)
-        var off = 0
-        while (off < n) {
-            val r = input.read(out, off, n - off)
-            if (r < 0) break
-            off += r
-        }
-        return if (off == n) out else out.copyOf(off)
     }
 
     // ---------- AICore / Gemini Nano (ML Kit GenAI Prompt 1.0.0-beta2) ----------
@@ -300,7 +312,10 @@ class BridgeService : Service() {
     }
 
     // ---------- OEM / systeme (sans OP15 Toolkit) ----------
-    private fun oemSpeak(text: String): String {
+    private val speechLock = Any()
+    private fun oemSpeak(text: String): String = synchronized(speechLock) { speakOne(text) }
+
+    private fun speakOne(text: String): String {
         if (text.isBlank()) return "texte vide"
         if (!ttsReady) {
             try { ttsInitLatch.await(4, TimeUnit.SECONDS) } catch (_: Exception) {}
@@ -309,17 +324,31 @@ class BridgeService : Service() {
         if (engine == null || !ttsReady) return "TTS indisponible sur cet appareil"
         return try {
             val latch = CountDownLatch(1)
-            val id = "hexora_${System.currentTimeMillis()}"
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            val id = java.util.UUID.randomUUID().toString()
+            val outcome = AtomicReference<String?>(null)
+            fun finish(key: String?, message: String) {
+                if (key == id && outcome.compareAndSet(null, message)) latch.countDown()
+            }
+            val registered = engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) { latch.countDown() }
+                override fun onDone(utteranceId: String?) = finish(utteranceId, "Texte lu a voix haute (TTS natif Hexora).")
                 @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) { latch.countDown() }
-                override fun onError(utteranceId: String?, errorCode: Int) { latch.countDown() }
+                override fun onError(utteranceId: String?) = finish(utteranceId, "Erreur TTS")
+                override fun onError(utteranceId: String?, errorCode: Int) = finish(utteranceId, "Erreur TTS $errorCode")
+                override fun onStop(utteranceId: String?, interrupted: Boolean) = finish(utteranceId, "Lecture interrompue")
             })
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
-            val ok = latch.await(20, TimeUnit.SECONDS)
-            if (ok) "Texte lu a voix haute (TTS natif Hexora)." else "Lecture TTS encore en cours (timeout 20 s)."
+            if (registered != TextToSpeech.SUCCESS) return "Erreur écouteur TTS"
+            try {
+                if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS)
+                    return "Erreur de lancement TTS"
+                if (!latch.await(20, TimeUnit.SECONDS)) {
+                    engine.stop()
+                    return "Délai TTS dépassé"
+                }
+                outcome.get() ?: "Erreur TTS"
+            } finally {
+                engine.setOnUtteranceProgressListener(null)
+            }
         } catch (e: Exception) {
             "Erreur TTS : ${e.message}"
         }
@@ -339,7 +368,7 @@ class BridgeService : Service() {
         )
         val status = pm.currentThermalStatus
         val headroom = try { pm.getThermalHeadroom(10) } catch (_: Exception) { Float.NaN }
-        return "Statut thermique (PowerManager) : $status (${names[status] ?: "inconnu"})\nHeadroom immediat : $headroom"
+        return "Statut thermique (PowerManager) : $status (${names[status] ?: "inconnu"})\nPrévision thermique à 10 s : $headroom"
     }
 
     private fun oemVibrate(ms: Long): String {
@@ -384,9 +413,7 @@ class BridgeService : Service() {
     private fun oemGetprop(key: String): String {
         if (key.isBlank()) return "cle vide"
         return try {
-            val p = ProcessBuilder("/system/bin/getprop", key).redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().use { it.readText() }.trim()
-            p.waitFor(3, TimeUnit.SECONDS)
+            val out = BridgeIO.run(ProcessBuilder("/system/bin/getprop", key), 3000L)
             if (out.isEmpty()) "(propriete vide)" else out
         } catch (e: Exception) { "Erreur getprop : ${e.message}" }
     }
@@ -441,10 +468,12 @@ class BridgeService : Service() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return "Reconnaissance vocale indisponible sur cet appareil"
         val latch = CountDownLatch(1)
         val result = AtomicReference("")
-        Handler(Looper.getMainLooper()).post {
-            var sr: SpeechRecognizer? = null
+        val handler = Handler(Looper.getMainLooper())
+        val active = AtomicReference<SpeechRecognizer?>(null)
+        val start = Runnable {
             try {
-                sr = SpeechRecognizer.createSpeechRecognizer(this)
+                val sr = SpeechRecognizer.createSpeechRecognizer(this)
+                active.set(sr)
                 sr.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -468,16 +497,23 @@ class BridgeService : Service() {
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
                     .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 sr.startListening(intent)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try { sr?.stopListening(); sr?.destroy() } catch (_: Exception) {}
-                    latch.countDown()
-                }, timeoutMs.coerceIn(2000, 30000))
             } catch (e: Exception) {
                 result.set("Erreur STT : ${e.message}")
                 latch.countDown()
             }
         }
-        latch.await(timeoutMs.coerceIn(2000, 30000) + 2000, TimeUnit.MILLISECONDS)
+        if (!handler.post(start)) return "Service vocal indisponible"
+        try {
+            latch.await(timeoutMs.coerceIn(2000, 30000), TimeUnit.MILLISECONDS)
+        } finally {
+            handler.removeCallbacks(start)
+            handler.post {
+                active.getAndSet(null)?.let { recognizer ->
+                    runCatching { recognizer.cancel() }
+                    runCatching { recognizer.destroy() }
+                }
+            }
+        }
         val text = result.get().trim()
         return if (text.isBlank()) "Aucune parole reconnue (timeout ${timeoutMs} ms)" else text
     }
@@ -535,13 +571,16 @@ class BridgeService : Service() {
 
     private fun captureScreen(): ByteArray? {
         return try {
-            val tmp = File(cacheDir, "hexora_cap.png")
-            try { tmp.delete() } catch (_: Exception) {}
-            rootExec("screencap -p ${tmp.absolutePath} && chmod 644 ${tmp.absolutePath}", 8000)
-            if (!tmp.exists()) return null
-            val b = tmp.readBytes()
-            try { tmp.delete() } catch (_: Exception) {}
-            if (b.size > 8) b else null
+            val tmp = File.createTempFile("hexora_cap_", ".png", cacheDir)
+            try {
+                rootExec("screencap -p ${tmp.absolutePath} && chmod 644 ${tmp.absolutePath}", 8000)
+                if (tmp.length() !in 9L..33554432L) return null
+                val b = tmp.readBytes()
+                if (b.size >= 8 && b.copyOfRange(0, 8).contentEquals(
+                        byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10))) b else null
+            } finally {
+                if (!tmp.delete()) Log.w(TAG, "Nettoyage capture incomplet")
+            }
         } catch (_: Exception) { null }
     }
 
@@ -569,30 +608,37 @@ class BridgeService : Service() {
     private fun ensureBackend() {
         Thread({
             try {
-                val extDir = getExternalFilesDir(null) ?: filesDir
-                val runtime = File(extDir, "runtime")
-                try { runtime.deleteRecursively() } catch (_: Exception) {}
-                copyAssetDir("harness", File(runtime, "harness"))
-                copyAssetDir("nodelibs", File(runtime, "nodelibs"))
-                val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
-                if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
-                nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
-                val rt = runtime.absolutePath
-                val modelsDir = File(filesDir, "models").absolutePath
-                val cmd = "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
-                    "R=/data/local/tmp/hexora-runtime; " +
-                    "rm -rf \$R; mkdir -p \$R/data; " +
-                    "cp -r \"$rt/.\" \$R/; " +
-                    "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
-                    "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
-                    "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
-                    "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
-                    "HEXORA_MODELS_DIR='$modelsDir' " +
-                    "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
-                    "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null > \$R/backend.log 2>&1 & " +
-                    "sleep 2; head -c 300 \$R/backend.log"
-                val out = rootExecGlobal(cmd, 30000)
-                Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
+                // Staging temporaire + DATA_DIR persistant (/data/local/tmp/hexora-runtime/data) :
+                // ne jamais supprimer $R ni ses données (notes, sessions, mémoire, réglages, journaux).
+                val runtime = java.nio.file.Files.createTempDirectory(
+                    (getExternalFilesDir(null) ?: filesDir).toPath(), "stage-"
+                ).toFile()
+                try {
+                    copyAssetDir("harness", File(runtime, "harness"))
+                    copyAssetDir("nodelibs", File(runtime, "nodelibs"))
+                    val nodeSrc = File(applicationInfo.nativeLibraryDir, "libnode.so")
+                    if (!nodeSrc.exists()) { Log.e(TAG, "libnode.so absent de nativeLibraryDir"); return@Thread }
+                    nodeSrc.copyTo(File(runtime, "libnode.so"), overwrite = true)
+                    val rt = runtime.absolutePath
+                    val modelsDir = File(filesDir, "models").absolutePath
+                    val cmd = "pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
+                        "R=/data/local/tmp/hexora-runtime; " +
+                        "mkdir -p \$R/data || exit 1; " +
+                        "rm -rf \$R/harness \$R/nodelibs; " +
+                        "cp -r \"$rt/harness\" \"$rt/nodelibs\" \"$rt/libnode.so\" \$R/ || exit 1; " +
+                        "chmod 755 \$R/libnode.so; chmod 644 \$R/nodelibs/*; " +
+                        "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token; chmod 600 /data/local/tmp/hexora-bridge.token; " +
+                        "cd \$R/harness/backend/src && LD_LIBRARY_PATH=\$R:\$R/nodelibs OPENSSL_CONF=/dev/null " +
+                        "HEXORA_DEVICE_BRIDGE=1 DATA_DIR=\$R/data PORT=4317 HOST=127.0.0.1 HOME=\$R TMPDIR=\$R " +
+                        "HEXORA_MODELS_DIR='$modelsDir' " +
+                        "NATIVE_BRIDGE_TOKEN='$authToken' HARNESS_TOKEN='$authToken' " +
+                        "nohup \$R/libnode.so \$R/harness/backend/src/server.mjs < /dev/null > \$R/backend.log 2>&1 & " +
+                        "sleep 2; head -c 300 \$R/backend.log"
+                    val out = rootExecGlobal(cmd, 30000)
+                    Log.i(TAG, "backend embarque: ${out.replace('\n', ' ').take(160)}")
+                } finally {
+                    if (!runtime.deleteRecursively()) Log.w(TAG, "Nettoyage du staging incomplet")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "backend embarque: ${e.message}")
             }
@@ -620,14 +666,10 @@ class BridgeService : Service() {
             return try {
                 val su = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").firstOrNull { File(it).exists() } ?: "su"
                 val escaped = cmd.replace("'", "'\\''")
-                val p = ProcessBuilder("/system/bin/sh", "-c", "$su -c '$escaped'").redirectErrorStream(true).start()
-                try { p.outputStream.close() } catch (_: Exception) {}
-                val out = ByteArrayOutputStream()
-                val t = Thread { try { p.inputStream.copyTo(out) } catch (_: Exception) {} }.apply { isDaemon = true; start() }
-                val finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-                if (!finished) { p.destroyForcibly(); return "timeout (${timeoutMs} ms)" }
-                t.join(500)
-                out.toString("UTF-8").trim()
+                BridgeIO.run(ProcessBuilder("/system/bin/sh", "-c", "$su -c '$escaped'"), timeoutMs)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                "Commande interrompue"
             } catch (e: Exception) {
                 "Erreur su : ${e.message}"
             }

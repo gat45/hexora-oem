@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private val fileRequestCode = 1001
     private var retryCount = 0
     private var lastUrl = ""
+    private val retry = Runnable { if (lastUrl.isNotEmpty()) web.loadUrl(lastUrl) }
     private val prefs by lazy { getSharedPreferences("hexora", MODE_PRIVATE) }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -73,7 +74,13 @@ class MainActivity : Activity() {
             }
         }
         web.webViewClient = object : WebViewClient() {
+            private var requestFailed = false
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                requestFailed = false
+            }
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (requestFailed) return
+                web.removeCallbacks(retry)
                 retryCount = 0
                 overlay.visibility = View.GONE
             }
@@ -81,9 +88,11 @@ class MainActivity : Activity() {
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame != true) return
                 // Le backend embarque demarre en quelques centaines de ms : on reessaie avant d'afficher l'ecran de secours.
+                requestFailed = true
+                web.removeCallbacks(retry)
                 if (retryCount < 8) {
                     retryCount++
-                    web.postDelayed({ if (lastUrl.isNotEmpty()) web.loadUrl(lastUrl) }, 1200)
+                    web.postDelayed(retry, 1200)
                 } else {
                     showOverlay()
                 }
@@ -122,7 +131,10 @@ class MainActivity : Activity() {
                 val base = normalize(urlInput.text.toString())
                 prefs.edit().putString("url", base).apply()
                 this@MainActivity.overlay.visibility = View.GONE
-                web.loadUrl(withLocalToken(base))
+                web.removeCallbacks(retry)
+                retryCount = 0
+                lastUrl = withLocalToken(base)
+                web.loadUrl(lastUrl)
             }
         }
         overlay.addView(title)
@@ -155,8 +167,8 @@ class MainActivity : Activity() {
         val local = base.startsWith("http://127.0.0.1:4317") || base.startsWith("http://localhost:4317")
         if (!local) return base
         val token = BridgeService.getOrCreateToken(this)
-        val sep = if (base.contains('?')) "&" else "?"
-        return "$base${sep}token=$token"
+        // Jeton dans le fragment (#) : jamais envoyé au serveur dans l'URL HTTP ni journalisé.
+        return "$base#token=$token"
     }
 
     private fun showOverlay() {
@@ -185,6 +197,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) {}
         filePathCallback = null
+        lastUrl = ""
+        try { web.removeCallbacks(retry) } catch (_: Exception) {}
         try { web.stopLoading() } catch (_: Exception) {}
         try { (web.parent as? ViewGroup)?.removeView(web) } catch (_: Exception) {}
         try { web.destroy() } catch (_: Exception) {}

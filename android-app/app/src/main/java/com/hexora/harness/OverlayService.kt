@@ -75,7 +75,7 @@ class OverlayService : Service() {
                     if (abs(dx) > 8 || abs(dy) > 8) moved = true
                     p.x = startX + dx.toInt()
                     p.y = startY + dy.toInt()
-                    wm.updateViewLayout(v, p)
+                    try { wm.updateViewLayout(v, p) } catch (_: Exception) { try { wm.removeView(v) } catch (_: Exception) {}; stopSelf() }
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {

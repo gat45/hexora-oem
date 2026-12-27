@@ -2,22 +2,27 @@ package com.hexora.harness
 
 import android.content.Context
 import android.content.Intent
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
- * Traduction OEM ColorOS (com.coloros.translate) avec retour du texte traduit, sans app OP15.
- * Lance une Activity transparente qui appelle ACTION_PROCESS_TEXT et attend le resultat.
+ * Traduction OEM ColorOS (com.coloros.translate) sans OP15 Toolkit.
+ *
+ * Chaque demande possède son propre CompletableFuture (pas de résultat partagé entre appels) :
+ * une interruption ou un timeout ne laisse pas l'état "waiting" bloqué, et une demande
+ * concurrente est refusée explicitement.
  */
 object OemTranslate {
-    private val lock = Object()
-    private var waiting = false
-    private var result: String? = null
+    private val lock = Any()
+    private var pending: CompletableFuture<String?>? = null
 
     fun request(context: Context, text: String, timeoutMs: Long = 18000): String {
         if (text.isBlank()) return "texte vide"
+        val future = CompletableFuture<String?>()
         synchronized(lock) {
-            if (waiting) return "traduction deja en cours"
-            waiting = true
-            result = null
+            if (pending != null && !pending!!.isDone) return "traduction deja en cours"
+            pending = future
         }
         try {
             val i = Intent(context, TranslateProxyActivity::class.java)
@@ -27,25 +32,28 @@ object OemTranslate {
         } catch (e: Exception) {
             complete("Impossible de lancer le traducteur OEM : ${e.message}")
         }
-        synchronized(lock) {
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (waiting) {
-                val rem = deadline - System.currentTimeMillis()
-                if (rem <= 0) {
-                    waiting = false
-                    return "Delai depasse pour la traduction OEM (le traducteur n'a pas repondu)"
-                }
-                try { lock.wait(rem) } catch (_: InterruptedException) { break }
-            }
-            return result ?: "(aucune traduction retournee par le moteur OEM)"
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+                ?: "(aucune traduction retournee par le moteur OEM)"
+        } catch (e: TimeoutException) {
+            synchronized(lock) { if (pending === future) pending = null }
+            "Delai depasse pour la traduction OEM (le traducteur n'a pas repondu)"
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            synchronized(lock) { if (pending === future) pending = null }
+            "Traduction interrompue"
+        } catch (e: Exception) {
+            synchronized(lock) { if (pending === future) pending = null }
+            "Erreur traduction OEM : ${e.message}"
         }
     }
 
     fun complete(value: String?) {
-        synchronized(lock) {
-            result = value
-            waiting = false
-            lock.notifyAll()
+        val f = synchronized(lock) {
+            val p = pending
+            pending = null
+            p
         }
+        f?.complete(value)
     }
 }
