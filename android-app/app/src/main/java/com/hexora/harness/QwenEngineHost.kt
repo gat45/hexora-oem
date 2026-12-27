@@ -135,6 +135,13 @@ object QwenEngineHost {
 
     /** Génération de contrôle minimale (SSE, 1 jeton) après démarrage de l'API. */
     private fun warmupGeneration(port: Int): String? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        var phase = "build"
+        var events = 0
+        fun mark(label: String) {
+            phase = label
+            Log.i(TAG, "HX34 warmup phase=$phase ms=${android.os.SystemClock.elapsedRealtime()-t0} events=$events")
+        }
         var conn: java.net.HttpURLConnection? = null
         return try {
             val body = JSONObject()
@@ -152,30 +159,40 @@ object QwenEngineHost {
             c.readTimeout = 30000
             c.setRequestProperty("Content-Type", "application/json")
             if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
+            mark("write")
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            mark("headers")
             val code = c.responseCode
+            mark("http-$code")
             if (code != 200) {
                 val err = runCatching { c.errorStream?.bufferedReader()?.use { r -> r.readText().take(200) } ?: "" }.getOrDefault("")
                 return "HTTP $code $err".trim()
             }
             var sawDone = false
             var content = ""
+            mark("first-data")
             c.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
                 while (true) {
                     val line = br.readLine() ?: break
                     if (!line.startsWith("data:")) continue
+                    events++
+                    if (events == 1) mark("await-content")
                     val p = line.substring(5).trim()
-                    if (p == "[DONE]") { sawDone = true; break }
+                    if (p == "[DONE]") { sawDone = true; mark("done"); break }
                     val d = runCatching { JSONObject(p) }.getOrNull() ?: continue
                     val ch = d.optJSONArray("choices")?.optJSONObject(0) ?: continue
                     val delta = ch.optJSONObject("delta")
-                    if (delta != null && !delta.isNull("content")) content += delta.optString("content")
+                    if (delta != null && !delta.isNull("content")) {
+                        content += delta.optString("content")
+                        if (content.isNotEmpty() && phase != "await-done") mark("await-done")
+                    }
                 }
             }
             if (!sawDone) "flux SSE interrompu sans [DONE]"
             else if (content.isEmpty()) "génération vide"
             else null
         } catch (e: Exception) {
+            Log.e(TAG, "HX34 warmup failure phase=$phase ms=${android.os.SystemClock.elapsedRealtime()-t0} events=$events type=${e.javaClass.simpleName}")
             "${e.javaClass.simpleName}: ${e.message}"
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
