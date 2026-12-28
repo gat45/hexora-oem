@@ -126,7 +126,8 @@ object QwenEngineHost {
 
     private fun rawHttp(port: Int, method: String, path: String, body: String = "",
                         headers: Map<String, String> = emptyMap(),
-                        connectMs: Int = 3000, readMs: Int = 30000): RawHttp {
+                        connectMs: Int = 3000, readMs: Int = 30000,
+                        onFirstByte: (() -> Unit)? = null): RawHttp {
         val sock = java.net.Socket()
         try {
             sock.connect(java.net.InetSocketAddress("127.0.0.1", port), connectMs)
@@ -164,6 +165,7 @@ object QwenEngineHost {
                 }
             }
             val raw = java.io.ByteArrayOutputStream()
+            onFirstByte?.invoke()
             if (chunked) {
                 while (true) {
                     val sizeLine = rawReadLine(inp) ?: break
@@ -185,7 +187,7 @@ object QwenEngineHost {
                 var got = 0
                 while (got < contentLength) {
                     val r = inp.read(buf, got, contentLength - got)
-                    if (r < 0) break
+                    if (r < 0) throw java.io.EOFException("corps HTTP tronque ($got/$contentLength)")
                     got += r
                 }
                 raw.write(buf, 0, got)
@@ -246,12 +248,12 @@ object QwenEngineHost {
             val headers = mutableMapOf("Content-Type" to "application/json")
             if (localApiKey.isNotEmpty()) headers["Authorization"] = "Bearer $localApiKey"
             mark("write")
-            val r = rawHttp(port, "POST", "/v1/chat/completions", body.toString(), headers, 3000, 30000)
+            val r = rawHttp(port, "POST", "/v1/chat/completions", body.toString(), headers, 3000, 30000,
+                onFirstByte = { mark("first-data") })
             mark("http-${r.code}")
             if (r.code != 200) return "HTTP ${r.code} ${r.body.take(200)}".trim()
             var sawDone = false
             var content = ""
-            mark("first-data")
             for (line in r.body.split('\n')) {
                 val line2 = line.trimEnd('\r')
                 if (!line2.startsWith("data:")) continue
