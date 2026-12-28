@@ -253,6 +253,11 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
   let usage = null;
   let timingTps = null;
   let finishReason = null;
+  let decodeTps = null;
+  let prefillTps = null;
+  let ttftMs = null;
+  const streamStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const pos = (n) => (Number.isFinite(Number(n)) && Number(n) > 0 ? Number(n) : null);
 
   if (provider.stream && !strict) {
     const res = await callFetch(fetchImpl, endpointOf(provider), {
@@ -268,44 +273,60 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let sawDone = false;
     const callsByIndex = new Map();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let chunk;
-        try {
-          chunk = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (chunk.usage) usage = chunk.usage;
-        if (chunk.timings?.predicted_per_second) timingTps = Number(chunk.timings.predicted_per_second);
-        if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (typeof delta.content === 'string' && delta.content) {
-          content += delta.content;
-          onDelta(delta.content);
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            const acc = callsByIndex.get(idx) || { id: '', name: '', arguments: '' };
-            if (tc.id) acc.id = tc.id;
-            if (tc.function?.name) acc.name += tc.function.name;
-            if (tc.function?.arguments) acc.arguments += tc.function.arguments;
-            callsByIndex.set(idx, acc);
+    try {
+      outer: for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (!payload) continue;
+          if (payload === '[DONE]') { sawDone = true; break outer; }
+          let chunk;
+          try {
+            chunk = JSON.parse(payload);
+          } catch {
+            throw new Error(`Flux SSE JSON invalide : ${payload.slice(0, 160)}`);
+          }
+          if (chunk.usage) usage = chunk.usage;
+          const t = chunk.timings || {};
+          const d = pos(t.predicted_per_second ?? chunk.tokens_per_second);
+          if (d !== null) { decodeTps = d; timingTps = d; }
+          const p = pos(t.prompt_per_second) ?? (pos(t.prompt_n) && pos(t.prompt_ms) ? 1000 * pos(t.prompt_n) / pos(t.prompt_ms) : null);
+          if (p !== null) prefillTps = p;
+          if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
+          const delta = chunk.choices?.[0]?.delta;
+          if (!delta) continue;
+          if (typeof delta.content === 'string' && delta.content) {
+            if (ttftMs === null && content === '' && delta.content.trim()) {
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              ttftMs = Math.round(now - streamStart);
+            }
+            content += delta.content;
+            onDelta(delta.content);
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              const acc = callsByIndex.get(idx) || { id: '', name: '', arguments: '' };
+              if (tc.id) acc.id = tc.id;
+              if (tc.function?.name) acc.name += tc.function.name;
+              if (tc.function?.arguments) acc.arguments += tc.function.arguments;
+              callsByIndex.set(idx, acc);
+            }
           }
         }
       }
+      if (!sawDone) throw new Error('Flux SSE incomplet : marqueur [DONE] absent');
+      if (buffer.trim()) throw new Error(`Flux SSE tronque : fragment sans fin de ligne (${buffer.slice(0, 80)})`);
+    } finally {
+      try { await reader.cancel(); } catch {}
     }
     nativeCalls = [...callsByIndex.entries()]
       .sort((a, b) => a[0] - b[0])
@@ -358,5 +379,6 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
   if (!tokensPerSecond && usage?.completion_tokens && durationMs > 0) {
     tokensPerSecond = usage.completion_tokens / (durationMs / 1000);
   }
-  return { content, toolCalls, usage, durationMs, tokensPerSecond, finishReason, truncated };
+  return { content, toolCalls, usage, durationMs, tokensPerSecond, finishReason, truncated,
+    metrics: { decode_tps: decodeTps, prefill_tps: prefillTps, ttft_ms: ttftMs } };
 }
