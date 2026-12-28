@@ -40,6 +40,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.locks.ReentrantLock
+import android.os.SystemClock
+import java.net.SocketTimeoutException
 
 /**
  * Pont natif de l'app unique Hexora Harness (sans OP15 Toolkit) : petit serveur HTTP loopback
@@ -53,13 +58,26 @@ class BridgeService : Service() {
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
     private val listener = BridgeIO.Listener()
     @Volatile private var running = false
+    // F3 : pool d'entree (en-tetes + operations courtes) distinct du pool long.
     private val workers = java.util.concurrent.ThreadPoolExecutor(
-        4, 16, 60L, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue<Runnable>(128)
+        4, 8, 60L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(16),
+        java.util.concurrent.ThreadFactory { r -> Thread(r, "hexora-bridge-short").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
     )
+    // F3 : file longue bornee ; rejet => 503, sans attendre dans le pool d'entree.
+    private val longOps = java.util.concurrent.ThreadPoolExecutor(
+        2, 2, 60L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(4),
+        java.util.concurrent.ThreadFactory { r -> Thread(r, "hexora-bridge-long").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+    )
+    private val closer = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "hexora-bridge-deadline").apply { isDaemon = true }
+    }
+    private val generationLock = ReentrantLock()
     private val clients = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
     @Volatile private var backendThread: Thread? = null
     @Volatile private var backendProcess: Process? = null
-    private val suLock = Object()
+    private val suLock = ReentrantLock()
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
     private val ttsInitLatch = CountDownLatch(1)
@@ -73,6 +91,9 @@ class BridgeService : Service() {
     companion object {
         const val PORT = 8790
         private const val TAG = "HexoraBridge"
+        private const val HEADER_TIMEOUT_MS = 8000L
+        private const val SHORT_DEADLINE_MS = 35000L
+        private const val LONG_DEADLINE_MS = 240000L
         private const val AUTH_PREFS = "hexora_auth"
         private const val AUTH_KEY = "device_token"
 
@@ -148,7 +169,20 @@ class BridgeService : Service() {
             clients.clear()
         }
         workers.shutdownNow()
+        longOps.shutdownNow()
+        closer.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun sendStatusAndClose(client: Socket, status: String, message: String) {
+        runCatching {
+            val msg = message.toByteArray(Charsets.UTF_8)
+            val out = client.getOutputStream()
+            out.write("HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.write(msg)
+            out.flush()
+        }
+        try { client.close() } catch (_: Exception) {}
     }
 
     private fun startServer() {
@@ -160,6 +194,7 @@ class BridgeService : Service() {
                 if (!listener.register(ss)) return@Thread
                 while (running) {
                     val client = try { ss.accept() } catch (_: Exception) { break }
+                    val acceptedAt = SystemClock.elapsedRealtime()
                     try {
                         clients.add(client)
                         if (!running) {
@@ -167,8 +202,12 @@ class BridgeService : Service() {
                             try { client.close() } catch (_: Exception) {}
                             break
                         }
-                        workers.execute {
-                            try { handle(client) } finally { clients.remove(client) }
+                        try {
+                            client.soTimeout = HEADER_TIMEOUT_MS.toInt()
+                            workers.execute { handle(client, acceptedAt) }
+                        } catch (e: RejectedExecutionException) {
+                            clients.remove(client)
+                            sendStatusAndClose(client, "503 Service Unavailable", "pont occupe")
                         }
                     } catch (_: Exception) {
                         clients.remove(client)
@@ -184,12 +223,68 @@ class BridgeService : Service() {
         }, "hexora-bridge-accept").start()
     }
 
-    private fun handle(socket: Socket) {
+    private fun isLongRequest(method: String, path: String): Boolean = when (path) {
+        "/qwen/complete", "/qwen/stop", "/qwen/start", "/qwen/vision/ensure",
+        "/root/status", "/root/exec", "/root/write",
+        "/ui/act", "/screen/frame", "/ocr", "/diag/sample",
+        "/oem/listen", "/oem/speak", "/oem/boost", "/oem/overlay", "/oem/open_app",
+        "/aicore/generate", "/aicore/summarize", "/aicore/proofread", "/aicore/rewrite",
+        "/aiunit/translate" -> true
+        else -> false
+    }
+
+    private fun readHeaders(input: BufferedInputStream, socket: Socket, deadlineMs: Long): String? {
+        val buf = ByteArrayOutputStream()
+        var state = 0
+        while (buf.size() < 16384) {
+            val rem = deadlineMs - SystemClock.elapsedRealtime()
+            if (rem <= 0) throw SocketTimeoutException("en-tetes hors delai")
+            socket.soTimeout = rem.coerceAtMost(1000L).toInt().coerceAtLeast(1)
+            val b = try { input.read() } catch (e: SocketTimeoutException) {
+                if (SystemClock.elapsedRealtime() >= deadlineMs) throw e
+                continue
+            }
+            if (b < 0) {
+                if (buf.size() == 0) return null
+                throw BridgeIO.ProtocolError(431)
+            }
+            buf.write(b)
+            state = when {
+                (state == 0 || state == 2) && b == '\r'.code -> state + 1
+                (state == 1 || state == 3) && b == '\n'.code -> state + 1
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        if (state != 4) throw BridgeIO.ProtocolError(431)
+        return buf.toString("UTF-8").trimEnd()
+    }
+
+    private fun readBody(input: BufferedInputStream, socket: Socket, size: Int, deadlineMs: Long): ByteArray {
+        if (size < 0 || size > 1_000_000) throw BridgeIO.ProtocolError(413)
+        val bytes = ByteArray(size)
+        var off = 0
+        while (off < size) {
+            val rem = deadlineMs - SystemClock.elapsedRealtime()
+            if (rem <= 0) throw SocketTimeoutException("corps hors delai")
+            socket.soTimeout = rem.coerceAtMost(1000L).toInt().coerceAtLeast(1)
+            val n = try { input.read(bytes, off, size - off) } catch (e: SocketTimeoutException) {
+                if (SystemClock.elapsedRealtime() >= deadlineMs) throw e
+                continue
+            }
+            if (n < 0) throw BridgeIO.ProtocolError(400)
+            off += n
+        }
+        return bytes
+    }
+
+    private fun handle(socket: Socket, acceptedAt: Long) {
+        var transferred = false
         try {
-            socket.soTimeout = 90000
+            val headerDeadline = acceptedAt + HEADER_TIMEOUT_MS
             val input = BufferedInputStream(socket.getInputStream())
-            val out = socket.getOutputStream()
-            val header = readHeaders(input) ?: return
+            val header = readHeaders(input, socket, headerDeadline) ?: return
             val lines = header.split("\r\n")
             val first = lines[0].split(" ")
             if (first.size < 2) return
@@ -212,18 +307,117 @@ class BridgeService : Service() {
                 }
             }
             if (suppliedToken != authToken) {
-                val msg = "token requis".toByteArray(Charsets.UTF_8)
-                out.write("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                out.write(msg); out.flush(); return
+                sendStatusAndClose(socket, "401 Unauthorized", "token requis")
+                return
             }
-            val bodyBytes = BridgeIO.readExact(input, contentLength ?: 0)
+            val bodyDeadline = acceptedAt + HEADER_TIMEOUT_MS + 10000L
+            val bodyBytes = readBody(input, socket, contentLength ?: 0, bodyDeadline)
             // Toute action POST/PUT/PATCH exige un objet JSON explicite : pas de corps vide
             // silencieusement converti en {} qui déclencherait des valeurs par défaut.
             if (method in setOf("POST", "PUT", "PATCH") && bodyBytes.isEmpty()) throw BridgeIO.ProtocolError(400)
             val body = String(bodyBytes, Charsets.UTF_8)
             val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { throw BridgeIO.ProtocolError(400) }
 
-            // Capture ecran PNG brute (miroir /api/screen/frame du backend)
+            val long = isLongRequest(method, path)
+            val totalDeadline = acceptedAt + if (long) LONG_DEADLINE_MS else SHORT_DEADLINE_MS
+            val remaining = totalDeadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) {
+                sendStatusAndClose(socket, "503 Service Unavailable", "delai absolu depasse")
+                return
+            }
+            val timer = closer.schedule({ runCatching { socket.close() } }, remaining, TimeUnit.MILLISECONDS)
+            if (long) {
+                try {
+                    longOps.execute { runOwned(socket, timer, totalDeadline, method, path, args) }
+                    transferred = true
+                } catch (e: RejectedExecutionException) {
+                    timer.cancel(false)
+                    sendStatusAndClose(socket, "503 Service Unavailable", "file longue saturee")
+                }
+                return
+            }
+            try {
+                socket.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                executeRequest(socket, method, path, args, totalDeadline)
+            } finally {
+                timer.cancel(false)
+            }
+        } catch (e: BridgeIO.ProtocolError) {
+            val status = when (e.status) {
+                413 -> "413 Payload Too Large"
+                431 -> "431 Request Header Fields Too Large"
+                else -> "400 Bad Request"
+            }
+            runCatching {
+                socket.getOutputStream().write(
+                    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                )
+            }
+        } catch (e: SocketTimeoutException) {
+            sendStatusAndClose(socket, "408 Request Timeout", "delai depasse")
+        } catch (e: Exception) {
+            Log.e(TAG, "handle: ${e.message}")
+        } finally {
+            if (!transferred) {
+                clients.remove(socket)
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun runOwned(socket: Socket, timer: java.util.concurrent.ScheduledFuture<*>, deadlineMs: Long,
+                          method: String, path: String, args: JSONObject) {
+        try {
+            val rem = deadlineMs - SystemClock.elapsedRealtime()
+            if (rem <= 0) throw SocketTimeoutException("delai absolu depasse")
+            socket.soTimeout = rem.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            executeRequest(socket, method, path, args, deadlineMs)
+        } catch (e: BridgeIO.ProtocolError) {
+            val status = when (e.status) {
+                413 -> "413 Payload Too Large"
+                431 -> "431 Request Header Fields Too Large"
+                else -> "400 Bad Request"
+            }
+            runCatching { socket.getOutputStream().write("HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)) }
+        } catch (e: SocketTimeoutException) {
+            sendStatusAndClose(socket, "408 Request Timeout", "delai absolu depasse")
+        } catch (e: Exception) {
+            Log.e(TAG, "long: ${e.message}")
+        } finally {
+            timer.cancel(false)
+            clients.remove(socket)
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun writeTextResponse(socket: Socket, status: String, type: String, text: String) {
+        val out = socket.getOutputStream()
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val resp = "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        out.write(resp.toByteArray(Charsets.US_ASCII))
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun executeRequest(socket: Socket, method: String, path: String, args: JSONObject, deadlineMs: Long) {
+        if (SystemClock.elapsedRealtime() > deadlineMs) throw SocketTimeoutException("delai absolu depasse")
+        val out = socket.getOutputStream()
+        // F3 : admission exclusive de la generation tant que l'equivalence concurrente reste inconnue.
+        if (method == "POST" && path == "/qwen/complete") {
+            if (!generationLock.tryLock()) {
+                sendStatusAndClose(socket, "503 Service Unavailable", "generation deja en cours")
+                return
+            }
+            try {
+                val text = qwenComplete(args, deadlineMs)
+                if (SystemClock.elapsedRealtime() > deadlineMs) throw SocketTimeoutException("delai absolu depasse")
+                writeTextResponse(socket, "200 OK", "text/plain; charset=utf-8", text)
+            } finally {
+                generationLock.unlock()
+            }
+            return
+        }
+        // Capture ecran PNG brute (miroir /api/screen/frame du backend)
             if (method == "GET" && path == "/screen/frame") {
                 val png = captureScreen()
                 if (png == null) {
@@ -265,7 +459,6 @@ class BridgeService : Service() {
                     QwenProcessClient.cancelGeneration(applicationContext)
                     text = "annulation de génération demandée"
                 }
-                method == "POST" && path == "/qwen/complete" -> text = qwenComplete(args)
                 method == "GET" && path == "/qwen/telemetry" -> { type = "application/json"; text = QwenProcessClient.telemetry(applicationContext) }
                 method == "POST" && path == "/qwen/telemetry/reset" -> text = QwenProcessClient.resetTelemetry(applicationContext)
                 method == "POST" && path == "/qwen/route-trace" -> text = QwenProcessClient.setHandoffTrace(applicationContext, requireBool(args, "enable"), args.optBoolean("top8", false))
@@ -301,26 +494,11 @@ class BridgeService : Service() {
                 else -> { status = "404 Not Found"; text = "endpoint inconnu" }
             }
             val bytes = text.toByteArray(Charsets.UTF_8)
+            if (SystemClock.elapsedRealtime() > deadlineMs) throw SocketTimeoutException("delai absolu depasse")
             val resp = "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
             out.write(resp.toByteArray(Charsets.US_ASCII))
             out.write(bytes)
             out.flush()
-        } catch (e: BridgeIO.ProtocolError) {
-            val status = when (e.status) {
-                413 -> "413 Payload Too Large"
-                431 -> "431 Request Header Fields Too Large"
-                else -> "400 Bad Request"
-            }
-            runCatching {
-                socket.getOutputStream().write(
-                    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII)
-                )
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "handle: ${e.message}")
-        } finally {
-            try { socket.close() } catch (_: Exception) {}
-        }
     }
 
     private fun requiredString(args: JSONObject, key: String, allowBlank: Boolean = false): String {
@@ -491,13 +669,18 @@ class BridgeService : Service() {
     }
 
     // ---------- Mesure complète Qwen4 (TTFT / décodage / jetons / fin) via l'API locale ----------
-    private fun qwenComplete(args: JSONObject): String {
+    private fun qwenComplete(args: JSONObject, deadlineMs: Long = Long.MAX_VALUE): String {
         val prompt = requiredString(args, "prompt")
         // Limite relevee a 512 jetons (l'ancien plafond 128 tronquait les demandes 150/256).
         val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 512)
-        val temperature = args.optDouble("temperature", 0.6).toFloat().coerceIn(0.0f, 2.0f)
+        val rawTemp = args.optDouble("temperature", 0.6)
+        // Rapport 43 : refuser temperature 0 (mode deterministe non supporte par ce pont).
+        if (rawTemp.isNaN() || rawTemp <= 0.0 || rawTemp > 2.0) throw BridgeIO.ProtocolError(400)
+        val temperature = rawTemp.toFloat()
+        val nowRem = { (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L) }
         var conn: java.net.HttpURLConnection? = null
         try {
+            if (deadlineMs - SystemClock.elapsedRealtime() <= 0) throw SocketTimeoutException("delai absolu depasse")
             val body = JSONObject()
                 .put("model", "qwen4-les-hexagon.gguf")
                 .put("stream", true)
@@ -510,8 +693,8 @@ class BridgeService : Service() {
             conn = c
             c.requestMethod = "POST"
             c.doOutput = true
-            c.connectTimeout = 5000
-            c.readTimeout = 180000
+            c.connectTimeout = nowRem().coerceAtMost(5000L).toInt()
+            c.readTimeout = nowRem().coerceAtMost(180000L).toInt()
             c.setRequestProperty("Content-Type", "application/json")
             val qwenKey = QwenProcessClient.currentLocalApiKey(applicationContext)
             if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
@@ -532,6 +715,7 @@ class BridgeService : Service() {
             var finish: String? = null
             c.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
                 while (true) {
+                    if (deadlineMs != Long.MAX_VALUE && SystemClock.elapsedRealtime() > deadlineMs) throw SocketTimeoutException("delai absolu depasse")
                     val line = br.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
@@ -592,28 +776,6 @@ class BridgeService : Service() {
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
-    }
-
-    private fun readHeaders(input: BufferedInputStream): String? {
-        val buf = ByteArrayOutputStream()
-        var state = 0
-        while (buf.size() < 16384) {
-            val b = input.read()
-            if (b < 0) {
-                if (buf.size() == 0) return null
-                throw BridgeIO.ProtocolError(431)
-            }
-            buf.write(b)
-            state = when {
-                (state == 0 || state == 2) && b == '\r'.code -> state + 1
-                (state == 1 || state == 3) && b == '\n'.code -> state + 1
-                b == '\r'.code -> 1
-                else -> 0
-            }
-            if (state == 4) break
-        }
-        if (state != 4) throw BridgeIO.ProtocolError(431)
-        return buf.toString("UTF-8").trimEnd()
     }
 
     // ---------- AICore / Gemini Nano (ML Kit GenAI Prompt 1.0.0-beta2) ----------
@@ -1442,17 +1604,27 @@ class BridgeService : Service() {
     // ---------- root local (su) ----------
     private fun rootExec(cmd: String, timeoutMs: Long): String {
         if (cmd.isBlank()) return "commande vide"
-        synchronized(suLock) {
-            return try {
-                val su = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").firstOrNull { File(it).exists() } ?: "su"
-                val escaped = cmd.replace("'", "'\\''")
-                BridgeIO.run(ProcessBuilder("/system/bin/sh", "-c", "$su -c '$escaped'"), timeoutMs)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                "Commande interrompue"
-            } catch (e: Exception) {
-                "Erreur su : ${e.message}"
-            }
+        val budget = timeoutMs.coerceAtLeast(1L)
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget)
+        // F3 : l'attente du verrou su compte dans le delai de la commande.
+        val locked = try { suLock.tryLock(budget, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return "Commande interrompue"
+        }
+        if (!locked) return "Erreur su : verrou occupe (timeout $budget ms)"
+        return try {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingMs <= 0) return "Erreur su : timeout $budget ms"
+            val su = listOf("/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su").firstOrNull { File(it).exists() } ?: "su"
+            val escaped = cmd.replace("'", "'\\''")
+            BridgeIO.run(ProcessBuilder("/system/bin/sh", "-c", "$su -c '$escaped'"), remainingMs)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            "Commande interrompue"
+        } catch (e: Exception) {
+            "Erreur su : ${e.message}"
+        } finally {
+            suLock.unlock()
         }
     }
 }

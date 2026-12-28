@@ -227,11 +227,15 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     }
   }
   const minted = strict ? Math.max(1, Math.min(128, Number(provider.maxTokens) || 128)) : (provider.maxTokens || 768);
+  const temp = Number(provider.temperature ?? 0.6);
+  if (!Number.isFinite(temp) || temp <= 0 || temp > 2) {
+    throw new Error('Temperature invalide : valeur > 0 et <= 2 requise (0 refuse par le pont Qwen4).');
+  }
   const body = {
     model: provider.model || 'local',
     messages: outbound,
     max_tokens: minted,
-    temperature: provider.temperature ?? 0,
+    temperature: temp,
   };
   if (strict && Buffer.byteLength(JSON.stringify(body), 'utf8') > 65536) {
     throw new Error('Contrat Hexora Q40 : charge > 65536 octets.');
