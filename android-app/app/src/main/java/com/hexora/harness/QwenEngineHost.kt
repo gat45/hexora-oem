@@ -692,6 +692,7 @@ object QwenEngineHost {
 
         android.system.Os.unsetenv("HEXORA_OPENCL")
         android.system.Os.unsetenv("HEXORA_HX39_NO_LOOKAHEAD")
+        android.system.Os.unsetenv("HEXORA_HX45")
         applyDebugEnvFile(context)
         var e: com.mobiinfer.demo.LlamaEngine? = null
         var success = false
