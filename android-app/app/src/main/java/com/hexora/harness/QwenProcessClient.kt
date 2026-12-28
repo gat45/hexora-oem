@@ -66,21 +66,49 @@ object QwenProcessClient {
             bound = true
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                    val self = this
                     lock.withLock {
+                        if (connection !== self) return
                         remote = if (service != null) Messenger(service) else null
                         remoteReady.signalAll()
                     }
                 }
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    lock.withLock { remote = null; bound = false }
+                    val self = this
+                    lock.withLock {
+                        if (connection !== self) return
+                        // La liaison Android reste active : on garde bound=true et on ignore
+                        // tout rappel tardif d'une ancienne connexion (F2).
+                        remote = null
+                    }
                     failPending("service :qwen deconnecte")
                 }
                 override fun onBindingDied(name: ComponentName?) {
-                    lock.withLock { remote = null; bound = false }
+                    val self = this
+                    val appCtx = appContext
+                    val c: ServiceConnection?
+                    lock.withLock {
+                        if (connection !== self) return
+                        remote = null
+                        bound = false
+                        c = connection
+                        connection = null
+                    }
+                    if (appCtx != null && c != null) runCatching { appCtx.unbindService(c) }
                     failPending("binding :qwen mort")
                 }
                 override fun onNullBinding(name: ComponentName?) {
-                    lock.withLock { remote = null; bound = false }
+                    val self = this
+                    val appCtx = appContext
+                    val c: ServiceConnection?
+                    lock.withLock {
+                        if (connection !== self) return
+                        remote = null
+                        bound = false
+                        c = connection
+                        connection = null
+                    }
+                    if (appCtx != null && c != null) runCatching { appCtx.unbindService(c) }
                     failPending("binding :qwen nul")
                 }
             }

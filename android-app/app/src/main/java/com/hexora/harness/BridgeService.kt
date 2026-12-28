@@ -48,6 +48,9 @@ import java.util.concurrent.TimeUnit
  * ou directement une fois le backend embarque dans l'app.
  */
 class BridgeService : Service() {
+    // F1 : cycle de vie IPC hors du fil principal, et arret explicite sans nouvelle liaison.
+    private val lifecycleIO = Executors.newSingleThreadExecutor()
+    private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
     private val listener = BridgeIO.Listener()
     @Volatile private var running = false
     private val workers = java.util.concurrent.ThreadPoolExecutor(
@@ -111,9 +114,15 @@ class BridgeService : Service() {
             try { rootAuthorized = rootExec("id -u", 5000).trim() == "0" } catch (_: Exception) { rootAuthorized = false }
         }, "hexora-root-probe").start()
         ensureBackend()
-        // Le moteur vit dans le processus isole :qwen : le demarrage passe par IPC.
-        try { QwenProcessClient.ensureStarted(applicationContext) } catch (t: Throwable) {
-            Log.e(TAG, "qwen engine: ${t.message}")
+        // F1 : ne jamais attendre la liaison IPC sur le fil principal (onCreate).
+        lifecycleIO.execute {
+            if (closing.get()) return@execute
+            try {
+                val r = QwenProcessClient.ensureStarted(applicationContext)
+                if (r.startsWith("erreur")) Log.e(TAG, "IPC initial indisponible: $r")
+            } catch (t: Throwable) {
+                Log.e(TAG, "qwen engine: ${t.message}")
+            }
         }
     }
 
@@ -123,6 +132,8 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         running = false
+        closing.set(true)
+        try { lifecycleIO.shutdownNow() } catch (_: Throwable) {}
         try { QwenProcessClient.stop(applicationContext, 0) } catch (_: Throwable) {}
         try { backendProcess?.destroy() } catch (_: Exception) {}
         backendProcess = null
@@ -482,8 +493,8 @@ class BridgeService : Service() {
     // ---------- Mesure complète Qwen4 (TTFT / décodage / jetons / fin) via l'API locale ----------
     private fun qwenComplete(args: JSONObject): String {
         val prompt = requiredString(args, "prompt")
-        // Limite inter-moteurs 128 jetons (client Hexora) ; le moteur accepte davantage mais on borne l'essai.
-        val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 128)
+        // Limite relevee a 512 jetons (l'ancien plafond 128 tronquait les demandes 150/256).
+        val maxTokens = args.optInt("max_tokens", 64).coerceIn(1, 512)
         val temperature = args.optDouble("temperature", 0.6).toFloat().coerceIn(0.0f, 2.0f)
         var conn: java.net.HttpURLConnection? = null
         try {

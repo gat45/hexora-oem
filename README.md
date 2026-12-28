@@ -100,6 +100,8 @@ node --test
 - `docs/39-OPENCL-CHARGE-DANS-QWEN.md` — `libggml-opencl.so` exporte `ggml_backend_init` et est réellement chargé dans `:qwen` (Backend count 3, GPUOpenCL Adreno 840 7556 MiB) ; inférence encore HTP par défaut.
 - `docs/40-HX44-OPENCL-Q40-TUILED-HOST-TESTS.md` — HX44 Q4_0 tuilé lu directement par OpenCL : tests hôte **2/2 PASS** (3072 tuiles, gate/up 512, down 2048 ; mock CL quarantaine) ; pas encore branché dans `:qwen`.
 - `docs/41-HX39-SONDE-OPENCL-OPTIONNELLE-QWEN.md` — HX39 validé : `HEXORA_OPENCL=0` → opencl=off ; `=1` → Adreno 840 énuméré, `routed=0`, Backend count reste 2 (pas d'enregistrement global).
+- `docs/42-RECHERCHE-REVERSE-MOBIINFER-ROWS2.md` — synthèse reverse rvs-snap (route=5, DFlash2 rows=2, top-k/lookahead résiduel, adaptation hunk llama-moe-slot rows2).
+- `docs/44-RESULTATS-150-TOKENS-ET-CORRECTIONS-PONT.md` — 150 jetons : 13,29 tok/s (T=0) et 14,57 tok/s (T=0,6), TTFT 1509/1458 ms ; plafond pont 128→512 ; F1/F2 appliqués ; F3/F4/SSE/UI restants.
 
 ## Licence / clean-room
 
