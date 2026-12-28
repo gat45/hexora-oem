@@ -105,6 +105,104 @@ object QwenEngineHost {
         return key
     }
 
+    /** Lecture d'une ligne CRLF/LF sur un flux brut (sans BufferedReader/OkHttp). */
+    private fun rawReadLine(inp: InputStream): String? {
+        val b = java.io.ByteArrayOutputStream()
+        while (true) {
+            val c = inp.read()
+            if (c < 0) return if (b.size() == 0) null else b.toString("UTF-8")
+            if (c == '\n'.code) break
+            if (c != '\r'.code) b.write(c)
+        }
+        return b.toString("UTF-8")
+    }
+
+    /**
+     * Client HTTP/1.1 minimal sur java.net.Socket vers 127.0.0.1:8080.
+     * Evite HttpURLConnection/OkHttp/Okio dans :qwen (watchdog Okio JIT qui
+     * crashait en SIGSEGV pendant HX45 shadow rows=2, tombstones 00/01).
+     */
+    private class RawHttp(val code: Int, val body: String)
+
+    private fun rawHttp(port: Int, method: String, path: String, body: String = "",
+                        headers: Map<String, String> = emptyMap(),
+                        connectMs: Int = 3000, readMs: Int = 30000): RawHttp {
+        val sock = java.net.Socket()
+        try {
+            sock.connect(java.net.InetSocketAddress("127.0.0.1", port), connectMs)
+            sock.soTimeout = readMs
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val sb = StringBuilder()
+            sb.append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+            sb.append("Host: 127.0.0.1:").append(port).append("\r\n")
+            sb.append("Connection: close\r\n")
+            sb.append("Accept: */*\r\n")
+            for ((k, v) in headers) sb.append(k).append(": ").append(v).append("\r\n")
+            if (body.isNotEmpty() || method == "POST") {
+                sb.append("Content-Length: ").append(bytes.size).append("\r\n")
+            }
+            sb.append("\r\n")
+            val out = sock.getOutputStream()
+            out.write(sb.toString().toByteArray(Charsets.UTF_8))
+            if (bytes.isNotEmpty()) out.write(bytes)
+            out.flush()
+            val inp = BufferedInputStream(sock.getInputStream())
+            val statusLine = rawReadLine(inp) ?: throw java.io.EOFException("reponse HTTP vide")
+            val parts = statusLine.split(" ")
+            val code = parts.getOrNull(1)?.toIntOrNull() ?: throw java.io.IOException("statut HTTP invalide: $statusLine")
+            var chunked = false
+            var contentLength = -1
+            while (true) {
+                val line = rawReadLine(inp) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim().lowercase()
+                    val v = line.substring(idx + 1).trim()
+                    if (k == "transfer-encoding" && v.lowercase().contains("chunked")) chunked = true
+                    if (k == "content-length") contentLength = v.toIntOrNull() ?: -1
+                }
+            }
+            val raw = java.io.ByteArrayOutputStream()
+            if (chunked) {
+                while (true) {
+                    val sizeLine = rawReadLine(inp) ?: break
+                    val sizeHex = sizeLine.substringBefore(';').trim()
+                    val n = sizeHex.toIntOrNull(16) ?: throw java.io.IOException("chunk invalide: $sizeLine")
+                    if (n == 0) break
+                    val buf = ByteArray(n)
+                    var got = 0
+                    while (got < n) {
+                        val r = inp.read(buf, got, n - got)
+                        if (r < 0) throw java.io.EOFException("chunk tronque")
+                        got += r
+                    }
+                    raw.write(buf)
+                    rawReadLine(inp) // CRLF de fin de chunk
+                }
+            } else if (contentLength >= 0) {
+                val buf = ByteArray(contentLength)
+                var got = 0
+                while (got < contentLength) {
+                    val r = inp.read(buf, got, contentLength - got)
+                    if (r < 0) break
+                    got += r
+                }
+                raw.write(buf, 0, got)
+            } else {
+                val buf = ByteArray(4096)
+                while (true) {
+                    val r = inp.read(buf)
+                    if (r < 0) break
+                    raw.write(buf, 0, r)
+                }
+            }
+            return RawHttp(code, raw.toString("UTF-8"))
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
     fun status(): String = buildString {
         val head = if (state.startsWith("prêt")) {
             val live = localApiReady(LOCAL_API_PORT)
@@ -119,17 +217,12 @@ object QwenEngineHost {
     /** Interroge /v1/status : null si prêt, sinon motif. */
     private fun localApiReady(port: Int): String? {
         return try {
-            val c = java.net.URL("http://127.0.0.1:$port/v1/status").openConnection() as java.net.HttpURLConnection
-            c.connectTimeout = 1200
-            c.readTimeout = 1200
-            if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
-            try {
-                if (c.responseCode != 200) return "HTTP ${c.responseCode}"
-                val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val o = JSONObject(body)
-                if (o.optBoolean("ready", false)) null
-                else "worker: ${o.optString("state", "inconnu")}"
-            } finally { c.disconnect() }
+            val headers = if (localApiKey.isNotEmpty()) mapOf("Authorization" to "Bearer $localApiKey") else emptyMap()
+            val r = rawHttp(port, "GET", "/v1/status", "", headers, 1200, 1200)
+            if (r.code != 200) return "HTTP ${r.code}"
+            val o = JSONObject(r.body)
+            if (o.optBoolean("ready", false)) null
+            else "worker: ${o.optString("state", "inconnu")}"
         } catch (e: Exception) { "${e.javaClass.simpleName}: ${e.message}" }
     }
 
@@ -142,7 +235,6 @@ object QwenEngineHost {
             phase = label
             Log.i(TAG, "HX34 warmup phase=$phase ms=${android.os.SystemClock.elapsedRealtime()-t0} events=$events")
         }
-        var conn: java.net.HttpURLConnection? = null
         return try {
             val body = JSONObject()
                 .put("model", "qwen4-les-hexagon.gguf")
@@ -151,41 +243,28 @@ object QwenEngineHost {
                 .put("max_tokens", 1)
                 .put("temperature", 0.6)
                 .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-            val c = java.net.URL("http://127.0.0.1:$port/v1/chat/completions").openConnection() as java.net.HttpURLConnection
-            conn = c
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.connectTimeout = 3000
-            c.readTimeout = 30000
-            c.setRequestProperty("Content-Type", "application/json")
-            if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
+            val headers = mutableMapOf("Content-Type" to "application/json")
+            if (localApiKey.isNotEmpty()) headers["Authorization"] = "Bearer $localApiKey"
             mark("write")
-            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            mark("headers")
-            val code = c.responseCode
-            mark("http-$code")
-            if (code != 200) {
-                val err = runCatching { c.errorStream?.bufferedReader()?.use { r -> r.readText().take(200) } ?: "" }.getOrDefault("")
-                return "HTTP $code $err".trim()
-            }
+            val r = rawHttp(port, "POST", "/v1/chat/completions", body.toString(), headers, 3000, 30000)
+            mark("http-${r.code}")
+            if (r.code != 200) return "HTTP ${r.code} ${r.body.take(200)}".trim()
             var sawDone = false
             var content = ""
             mark("first-data")
-            c.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
-                while (true) {
-                    val line = br.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    events++
-                    if (events == 1) mark("await-content")
-                    val p = line.substring(5).trim()
-                    if (p == "[DONE]") { sawDone = true; mark("done"); break }
-                    val d = runCatching { JSONObject(p) }.getOrNull() ?: continue
-                    val ch = d.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                    val delta = ch.optJSONObject("delta")
-                    if (delta != null && !delta.isNull("content")) {
-                        content += delta.optString("content")
-                        if (content.isNotEmpty() && phase != "await-done") mark("await-done")
-                    }
+            for (line in r.body.split('\n')) {
+                val line2 = line.trimEnd('\r')
+                if (!line2.startsWith("data:")) continue
+                events++
+                if (events == 1) mark("await-content")
+                val p = line2.substring(5).trim()
+                if (p == "[DONE]") { sawDone = true; mark("done"); break }
+                val d = runCatching { JSONObject(p) }.getOrNull() ?: continue
+                val ch = d.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                val delta = ch.optJSONObject("delta")
+                if (delta != null && !delta.isNull("content")) {
+                    content += delta.optString("content")
+                    if (content.isNotEmpty() && phase != "await-done") mark("await-done")
                 }
             }
             if (!sawDone) "flux SSE interrompu sans [DONE]"
@@ -194,8 +273,6 @@ object QwenEngineHost {
         } catch (e: Exception) {
             Log.e(TAG, "HX34 warmup failure phase=$phase ms=${android.os.SystemClock.elapsedRealtime()-t0} events=$events type=${e.javaClass.simpleName}")
             "${e.javaClass.simpleName}: ${e.message}"
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -268,18 +345,14 @@ object QwenEngineHost {
                 return false
             }
             try {
-                val c = java.net.URL("http://127.0.0.1:$port/v1/status").openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 800
-                c.readTimeout = 800
-                if (localApiKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $localApiKey")
-                try {
-                    if (c.responseCode == 200) {
-                        val o = JSONObject(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
-                        // P33 : un champ state absent/vide n'est PAS un moteur disponible.
-                        val stateStr = o.optString("state", "")
-                        if (stateStr == "idle") return true
-                    }
-                } finally { c.disconnect() }
+                val headers = if (localApiKey.isNotEmpty()) mapOf("Authorization" to "Bearer $localApiKey") else emptyMap()
+                val r = rawHttp(port, "GET", "/v1/status", "", headers, 800, 800)
+                if (r.code == 200) {
+                    val o = JSONObject(r.body)
+                    // P33 : un champ state absent/vide n'est PAS un moteur disponible.
+                    val stateStr = o.optString("state", "")
+                    if (stateStr == "idle") return true
+                }
             } catch (_: Exception) { /* reessayer jusqu'au delai */ }
             try { Thread.sleep(100) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); return false }
         }
@@ -288,22 +361,13 @@ object QwenEngineHost {
 
     /** Appelle la barriere native /v1/internal/vision/prewarm (tache serveur serialisee). */
     private fun nativePrewarmVision(w: VisionLoad): String {
-        var conn: java.net.HttpURLConnection? = null
         return try {
             val internal = w.engine.localApiInternalTokenNative()
             if (internal.isNullOrEmpty()) return "echec prewarm vision: token interne absent"
-            val c = java.net.URL("http://127.0.0.1:$LOCAL_API_PORT/v1/internal/vision/prewarm").openConnection() as java.net.HttpURLConnection
-            conn = c
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.connectTimeout = 3000
-            c.readTimeout = 45000
-            c.setRequestProperty("Content-Type", "application/json")
-            c.setRequestProperty("Authorization", "Bearer $internal")
-            c.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
-            val code = c.responseCode
-            val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            if (code != 200) return "echec prewarm vision HTTP $code ${body.take(160)}"
+            val headers = mapOf("Content-Type" to "application/json", "Authorization" to "Bearer $internal")
+            val r = rawHttp(LOCAL_API_PORT, "POST", "/v1/internal/vision/prewarm", "{}", headers, 3000, 45000)
+            val body = r.body
+            if (r.code != 200) return "echec prewarm vision HTTP ${r.code} ${body.take(160)}"
             val o = try { JSONObject(body) } catch (_: Exception) { return "echec prewarm vision: reponse non JSON ${body.take(120)}" }
             val status = o.optString("status", "")
             val elapsed = o.optLong("elapsed_ms", 0L)
@@ -317,8 +381,6 @@ object QwenEngineHost {
             }
         } catch (t: Throwable) {
             "echec prewarm vision: ${t.javaClass.simpleName}: ${t.message}"
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
 
