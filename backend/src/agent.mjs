@@ -629,7 +629,8 @@ export class Agent {
         continue;
       }
       const text = result.content || streamed || 'Reponse vide';
-      session.messages.push({ role: 'assistant', content: text });
+      const metrics = result.metrics || { decode_tps: null, prefill_tps: null, ttft_ms: null };
+      session.messages.push({ role: 'assistant', content: text, metrics });
       const task = this.ensureTask(session);
       task.status = 'completed';
       task.updatedAt = Date.now();
@@ -637,7 +638,7 @@ export class Agent {
       delete session._webContext;
       delete session._webIndex;
       this.save(session);
-      emit({ type: 'done', message: text, tokensPerSecond: result.tokensPerSecond || null, usage: result.usage || null });
+      emit({ type: 'done', message: text, metrics, tokensPerSecond: result.tokensPerSecond || null, usage: result.usage || null });
       return;
     }
     const task = this.ensureTask(session);

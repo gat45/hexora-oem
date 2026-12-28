@@ -519,7 +519,7 @@ class BridgeService : Service() {
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             if (code != 200) {
-                val err = runCatching { c.errorStream?.bufferedReader()?.use { r -> r.readText().take(300) } ?: "" }.getOrDefault("")
+                val err = runCatching { c.errorStream?.bufferedReader()?.use { r -> (r.readLine() ?: "").take(300) } ?: "" }.getOrDefault("")
                 return JSONObject().put("ok", false).put("http", code).put("error", err).toString()
             }
             var ttftMs: Long? = null
@@ -1061,10 +1061,10 @@ class BridgeService : Service() {
         val clean = b64.replace("\r", "").replace("\n", "").trim()
         if (!Regex("^[A-Za-z0-9+/]*={0,2}$").matches(clean)) return "base64 invalide"
         val esc = path.replace("'", "'\\''")
-        // Écriture atomique : fichier temporaire dans le même dossier puis mv (rename atomique).
-        val cmd = "T='$esc.tmp.$$'; " +
+        // F4 : suffixe $$ hors guillemets (PID reel), echec explicite non masque.
+        val cmd = "T='$esc.tmp.'\$\$; " +
             "if printf '%s' '$clean' | base64 -d > \"\$T\" && chmod 644 \"\$T\" && mv -f \"\$T\" '$esc'; " +
-            "then ls -l '$esc'; else rm -f \"\$T\"; echo 'Ecriture atomique echouee'; fi"
+            "then ls -l '$esc'; else rm -f \"\$T\"; echo 'Ecriture atomique echouee'; exit 1; fi"
         return rootExec(cmd, 15000)
     }
 
@@ -1295,14 +1295,17 @@ class BridgeService : Service() {
         for (c in children) copyAssetDir(if (assetPath.isEmpty()) c else "$assetPath/$c", File(dest, c))
     }
 
-    private fun httpOk(url: String): Boolean = try {
-        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-        c.connectTimeout = 800
-        c.readTimeout = 800
-        val ok = c.responseCode == 200
-        c.disconnect()
-        ok
-    } catch (_: Exception) { false }
+    private fun httpOk(url: String): Boolean {
+        var c: java.net.HttpURLConnection? = null
+        return try {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            c = conn
+            conn.connectTimeout = 800
+            conn.readTimeout = 800
+            conn.responseCode == 200
+        } catch (_: Exception) { false }
+        finally { try { c?.disconnect() } catch (_: Exception) {} }
+    }
 
     private fun ensureBackend() {
         synchronized(this) {
@@ -1401,7 +1404,16 @@ class BridgeService : Service() {
                         val pid = runCatching { pidFile.readText().trim() }.getOrDefault("?")
                         Log.i(TAG, "backend non-root demarre pid=$pid (uid=$appUid) out=${out.trim().take(40)}")
                     } else {
-                        val tail = runCatching { logFile.readText().takeLast(500).replace('\n', ' ') }.getOrDefault("")
+                        val tail = runCatching {
+                val raf = java.io.RandomAccessFile(logFile, "r")
+                try {
+                    val len = minOf(4096L, raf.length())
+                    val buf = ByteArray(len.toInt())
+                    raf.seek(raf.length() - len)
+                    raf.readFully(buf)
+                    String(buf, Charsets.UTF_8).replace('\n', ' ').takeLast(500)
+                } finally { raf.close() }
+            }.getOrDefault("")
                         Log.e(TAG, "backend non-root echec: $tail")
                     }
                 } catch (e: Exception) {

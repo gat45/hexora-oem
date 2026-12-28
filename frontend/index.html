@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#080d17" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Hexora Harness</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="stage">
+    <div class="phone" id="phone">
+      <div class="screen">
+        <div class="bg-glow"></div>
+
+        <header class="appbar">
+          <button id="menu-btn" class="icon-btn" aria-label="Menu">☰</button>
+          <div class="appbar-title">
+            <div id="view-title" class="app-name">NEXUS</div>
+            <div id="session-title" class="sub"></div>
+          </div>
+          <button id="engine-pill" class="engine-pill" title="Moteurs &amp; IA">
+            <span id="health-dot" class="dot"></span>
+            <span id="engine-label">moteur…</span>
+          </button>
+        </header>
+
+        <main class="content">
+          <!-- Chat -->
+          <section id="view-chat" class="view active">
+            <div id="messages" class="messages"></div>
+            <div id="confirm-slot" class="confirm-slot"></div>
+            <form id="composer" class="composer">
+              <div class="quick-row">
+                <button type="button" class="chip mode-chip" id="mode-btn" title="Mode: LOCAL (sans web) / INTERNET (recherche web + sources) / AUTO">🔒 LOCAL</button>
+                <button type="button" class="chip" data-quick="screen">📸 Écran</button>
+                <button type="button" class="chip" data-quick="ui">👁 Lire l'écran</button>
+                <button type="button" class="chip" data-quick="settings">⚙ Paramètres</button>
+                <button type="button" class="chip" data-quick="web">🌐 Recherche web</button>
+              </div>
+              <div id="attachment-chip" class="attachment-chip" hidden></div>
+              <div class="input-row">
+                <button type="button" id="attach-btn" class="round-btn" title="Joindre un fichier texte">📎</button>
+                <input id="file-input" type="file" accept="image/*,.txt,.md,.json,.csv,.log,.xml,.yaml,.yml,.js,.ts,.kt,.py" hidden />
+                <button type="button" id="mic-btn" class="round-btn" title="Dicter" aria-pressed="false">🎤</button>
+                <textarea id="input" rows="1" placeholder="Message…"></textarea>
+                <button type="button" id="speak-btn" class="round-btn" title="Lecture vocale" aria-pressed="false">🔊</button>
+                <button type="button" id="stop-btn" class="round-btn stop" title="Arrêter" hidden>■</button>
+                <button type="submit" id="send-btn" class="send-btn" aria-label="Envoyer">↑</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- Outils -->
+          <section id="view-tools" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Outils</h2>
+                  <p class="muted">Activation par outil, disponibilité réelle (adb, matériel, API).</p>
+                </div>
+                <button id="tools-refresh" class="btn ghost">Rafraîchir</button>
+              </div>
+              <div id="tools-list" class="cards"></div>
+              <div class="panel-head">
+                <h2>Journal des exécutions</h2>
+                <button id="journal-clear" class="btn ghost">Effacer</button>
+              </div>
+              <div id="journal-list" class="cards"></div>
+            </div>
+          </section>
+
+          <!-- Mémoire -->
+          <section id="view-memory" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Mémoire locale</h2>
+                  <p class="muted">Souvenirs persistants injectés dans le contexte du modèle.</p>
+                </div>
+                <button id="memory-refresh" class="btn ghost">Rafraîchir</button>
+              </div>
+              <form id="memory-form" class="memory-form">
+                <input id="memory-input" type="text" placeholder="Ajouter un souvenir…" />
+                <button type="submit" class="btn primary">Ajouter</button>
+              </form>
+              <div id="memory-list" class="cards"></div>
+              <div class="panel-head"><h2>Cartes d'applications</h2></div>
+              <p class="muted">Conseils de navigation par package Android (cartes Droidrun), lus par l'agent via <code>app_card</code>.</p>
+              <form id="appcard-form" class="memory-form">
+                <input id="appcard-pkg" type="text" placeholder="com.android.settings" />
+                <input id="appcard-note" type="text" placeholder="Note d'usage…" />
+                <button type="submit" class="btn primary">Enregistrer</button>
+              </form>
+              <div id="appcards-list" class="cards"></div>
+            </div>
+          </section>
+
+          <!-- Notes -->
+          <section id="view-notes" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Notes</h2>
+                  <p class="muted">Notes locales partagées avec l'agent (<code>note_add</code>, <code>note_list</code>, <code>note_delete</code>).</p>
+                </div>
+                <button id="notes-refresh" class="btn ghost">Rafraîchir</button>
+              </div>
+              <form id="notes-form" class="memory-form">
+                <input id="notes-input" type="text" placeholder="Nouvelle note…" />
+                <button type="submit" class="btn primary">Ajouter</button>
+              </form>
+              <div id="notes-list" class="cards"></div>
+            </div>
+          </section>
+
+          <!-- Photo & retouche -->
+          <section id="view-photo" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Photo &amp; retouche</h2>
+                  <p class="muted">Image limitée à 1024 px, luminosité, contraste, saturation, noir &amp; blanc, rotation 90°, miroir — puis envoi au modèle (vision) ou téléchargement.</p>
+                </div>
+              </div>
+              <div class="photo-stage">
+                <canvas id="photo-canvas" class="photo-canvas" hidden></canvas>
+                <div id="photo-empty" class="muted">Choisis une image pour commencer.</div>
+              </div>
+              <input id="photo-input" type="file" accept="image/*" hidden />
+              <div class="photo-actions">
+                <button type="button" id="photo-pick" class="btn primary">Choisir une image</button>
+                <button type="button" id="photo-rotate" class="btn ghost" hidden>↻ Rotation 90°</button>
+                <button type="button" id="photo-flip" class="btn ghost" hidden>⇄ Miroir</button>
+              </div>
+              <div class="photo-controls" id="photo-controls" hidden>
+                <label class="pctl">Luminosité <span id="photo-bright-val">0</span><input id="photo-bright" type="range" min="-100" max="100" value="0" /></label>
+                <label class="pctl">Contraste <span id="photo-contrast-val">0</span><input id="photo-contrast" type="range" min="-100" max="100" value="0" /></label>
+                <label class="pctl">Saturation <span id="photo-sat-val">100</span><input id="photo-sat" type="range" min="0" max="200" value="100" /></label>
+                <label class="pctl row"><span>Noir &amp; blanc</span><input id="photo-gray" type="checkbox" /></label>
+              </div>
+              <div class="photo-actions" id="photo-actions" hidden>
+                <button type="button" id="photo-download" class="btn ghost">Télécharger</button>
+                <button type="button" id="photo-ocr" class="btn ghost">OCR (texte)</button>
+                <button type="button" id="photo-send" class="btn primary">Envoyer au chat (vision)</button>
+              </div>
+              <pre id="photo-ocr-out" class="term-out" hidden></pre>
+              <div id="photo-status" class="muted"></div>
+            </div>
+          </section>
+
+          <!-- Automatisations -->
+          <section id="view-automations" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Automatisations</h2>
+                  <p class="muted">Routines périodiques exécutées par l'agent (une session par passage ; confirmation requise pour les actions sensibles).</p>
+                </div>
+                <button id="auto-refresh" class="btn ghost">Rafraîchir</button>
+              </div>
+              <form id="auto-form" class="auto-form">
+                <input id="auto-name" type="text" placeholder="Nom" required />
+                <select id="auto-provider" class="select"></select>
+                <input id="auto-interval" type="number" min="1" value="60" title="Intervalle en minutes" />
+                <textarea id="auto-prompt" rows="2" placeholder="Instruction exécutée par l'agent…" required></textarea>
+                <button type="submit" class="btn primary">Créer la routine</button>
+              </form>
+              <div id="automations-list" class="cards"></div>
+            </div>
+          </section>
+
+          <!-- OP15 : tableau de bord materiel + terminal -->
+          <section id="view-op15" class="view">
+            <div class="panel-scroll" id="op15-scroll">
+              <div class="op15-head">
+                <div>
+                  <h2 id="op15-model">OP15</h2>
+                  <p class="muted" id="op15-sub">Lecture de l'appareil…</p>
+                </div>
+                <div class="op15-actions">
+                  <span id="op15-root-badge" class="pill">root ?</span>
+                  <button id="op15-refresh" class="btn ghost" title="Rafraîchir">↻</button>
+                </div>
+              </div>
+              <div id="op15-error" class="error-bubble" hidden></div>
+              <div id="op15-dash" class="dash-grid"></div>
+              <div id="op15-temps" class="dash-card span-2"></div>
+
+              <div class="term-card">
+                <div class="term-head">
+                  <span class="term-title">Terminal OP15</span>
+                  <label class="term-root"><input type="checkbox" id="term-root" checked /> root (su)</label>
+                  <button id="term-clear" class="btn ghost sm">Effacer</button>
+                </div>
+                <pre id="term-out" class="term-out" aria-live="polite"></pre>
+                <form id="term-form" class="term-form">
+                  <span class="term-prompt">$</span>
+                  <input id="term-input" type="text" placeholder="Commande… (ex: top -b -n 1 | head)" autocomplete="off" spellcheck="false" />
+                  <button type="submit" id="term-run" class="btn primary sm">Exécuter</button>
+                </form>
+                <div class="term-presets" id="term-presets">
+                  <button type="button" class="chip" data-cmd="uptime">uptime</button>
+                  <button type="button" class="chip" data-cmd="free -m">free -m</button>
+                  <button type="button" class="chip" data-cmd="top -b -n 1 | head -15">top</button>
+                  <button type="button" class="chip" data-cmd="dumpsys battery | head -12">batterie</button>
+                  <button type="button" class="chip" data-cmd="getprop | grep -iE 'hexagon|npu|soc'">hexagon</button>
+                  <button type="button" class="chip" data-cmd="ls -la /data/adb/modules">modules Magisk</button>
+                  <button type="button" class="chip" data-cmd="logcat -d -t 40">logcat</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Miroir ecran du telephone -->
+          <section id="view-screen" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Écran du téléphone</h2>
+                  <p class="muted">Flux live (capture adb toutes les ~1,2 s) — même principe que Droidrun/Mobile MCP sans vision.</p>
+                </div>
+                <label class="muted"><input type="checkbox" id="mirror-auto" checked /> auto</label>
+              </div>
+              <div class="mirror-wrap">
+                <img id="screen-mirror" class="mirror-img" alt="Écran du téléphone" />
+              </div>
+              <div id="mirror-status" class="muted" style="margin-top:8px">Prêt.</div>
+            </div>
+          </section>
+
+          <!-- Moteurs & IA -->
+          <section id="view-engines" class="view">
+            <div class="panel-scroll">
+              <div class="panel-head">
+                <div>
+                  <h2>Moteurs &amp; IA</h2>
+                  <p class="muted">État réel des moteurs locaux et des ponts IA / OEM de l'appareil.</p>
+                </div>
+                <button id="engines-refresh" class="btn ghost">Rafraîchir</button>
+              </div>
+              <div id="engines-list" class="cards"></div>
+
+              <div class="panel-head">
+                <div>
+                  <h2>Télécharger un modèle MobiInfer</h2>
+                  <p class="muted">Dépôts publics MobiInfer (ModelScope / HuggingFace), vérification SHA-256, reprise HTTP Range. Enregistrés dans <code>/sdcard/HexoraModels</code> puis détectés automatiquement comme modèles partagés.</p>
+                </div>
+                <button id="models-refresh" class="btn ghost">Actualiser</button>
+              </div>
+              <div id="models-storage-info" class="muted note"></div>
+              <div id="models-job" class="card model-job" style="display:none"></div>
+              <div id="models-catalog" class="cards"></div>
+
+              <div class="panel-head"><h2>Fournisseur du chat</h2></div>
+              <div class="engine-config">
+                <select id="provider-select" class="select"></select>
+                <button id="btn-settings" class="btn ghost">⚙ Régler</button>
+              </div>
+              <p class="muted note">
+                MobiInfer Qwen4 (8080) et OP15 HTP (8899) sont joints via <code>adb forward</code> ou l'app Android.
+                AICore / Gemini Nano et AI Unit passent par le pont natif s'il existe, sinon par l'API OP15 Toolkit.
+              </p>
+
+              <div class="panel-head"><h2>Gmail (OAuth 2.0)</h2></div>
+              <div class="dash-card">
+                <div class="dash-top">
+                  <span class="dash-label">Connexion Gmail</span>
+                  <span id="gmail-pill" class="pill">?</span>
+                </div>
+                <div class="mcp-form">
+                  <input id="gmail-client-id" type="text" placeholder="Client ID OAuth Google" autocomplete="off" />
+                  <input id="gmail-client-secret" type="password" placeholder="Client Secret (laisser vide pour conserver)" autocomplete="off" />
+                  <input id="gmail-redirect-uri" type="text" placeholder="http://127.0.0.1:4317/api/gmail/callback" />
+                  <div class="row">
+                    <button type="button" id="gmail-save" class="btn ghost sm">Enregistrer</button>
+                    <button type="button" id="gmail-connect" class="btn primary sm">Connecter Gmail</button>
+                    <button type="button" id="gmail-disconnect" class="btn ghost sm">Déconnecter</button>
+                  </div>
+                  <div id="gmail-status" class="muted"></div>
+                </div>
+              </div>
+
+              <div class="panel-head"><h2>Serveurs MCP sortants</h2></div>
+              <div class="dash-card">
+                <div class="mcp-form">
+                  <input id="mcp-name" type="text" placeholder="Nom (ex: tools)" />
+                  <input id="mcp-url" type="text" placeholder="URL MCP Streamable HTTP (ex: http://127.0.0.1:9000/mcp)" />
+                  <input id="mcp-headers" type="text" placeholder='Headers JSON optionnel : {"Authorization":"Bearer ..."}' />
+                  <button type="button" id="mcp-add" class="btn primary sm">Ajouter le serveur</button>
+                </div>
+                <div id="mcp-list" class="cards"></div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Tiroir latéral -->
+        <div id="drawer" class="drawer" aria-hidden="true">
+          <div class="drawer-backdrop" id="drawer-backdrop"></div>
+          <aside class="drawer-panel">
+            <div class="drawer-head">
+              <div class="brand">
+                <div class="brand-dot"></div>
+                <div>
+                  <div class="brand-name">HEXORA</div>
+                  <div class="brand-sub">Harnais Android · local</div>
+                </div>
+              </div>
+              <button id="drawer-close" class="icon-btn" aria-label="Fermer">✕</button>
+            </div>
+            <button id="new-chat" class="btn primary block">＋ Nouvelle conversation</button>
+            <nav class="nav">
+              <div class="nav-label">Pilotage</div>
+              <button class="nav-item tab active" data-view="chat"><span>💬</span> Chat</button>
+              <button class="nav-item tab" data-view="op15"><span>⚡</span> OP15</button>
+              <button class="nav-item tab" data-view="screen"><span>📱</span> Écran du téléphone</button>
+              <button class="nav-item tab" data-view="notes"><span>📝</span> Notes</button>
+              <button class="nav-item tab" data-view="photo"><span>🖼</span> Photo &amp; retouche</button>
+              <div class="nav-label">Configuration</div>
+              <button class="nav-item tab" data-view="engines"><span>🧠</span> Moteurs &amp; IA</button>
+              <button class="nav-item tab" data-view="tools"><span>🧰</span> Outils</button>
+              <button class="nav-item tab" data-view="memory"><span>📌</span> Mémoire</button>
+              <button class="nav-item tab" data-view="automations"><span>⏱</span> Automatisations</button>
+            </nav>
+            <div class="section-label">Conversations</div>
+            <div id="session-list" class="session-list"></div>
+            <div class="sidebar-footer">
+              <span id="health-text">connexion…</span>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="settings-dialog" class="dialog">
+    <div class="dialog-body">
+      <h2>Réglages fournisseur</h2>
+      <div id="settings-fields" class="fields"></div>
+      <div id="settings-test" class="muted"></div>
+      <div class="dialog-actions">
+        <button type="button" id="settings-test-btn" class="btn ghost">Tester le moteur</button>
+        <button type="button" id="settings-close" class="btn ghost">Fermer</button>
+        <button type="button" id="settings-save" class="btn primary">Enregistrer</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
