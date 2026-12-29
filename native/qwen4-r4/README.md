@@ -12,17 +12,48 @@ git -C "$FORK" apply --check "$PWD/native/qwen4-r4/r4.patch"
 git -C "$FORK" apply "$PWD/native/qwen4-r4/r4.patch"
 ~~~
 
-Reconstruire libmobiinfer.so et ses dépendances avec le build Android arm64 du fork, puis le harnais avec ces bibliothèques. Le binaire antérieur ne renvoie pas l’accusé R4 et le démarrage avec candidat sera refusé. Ne jamais ignorer ce refus. L’intégration n’utilise pas setResidualProjectionNative, qui cible une autre projection. Elle configure common_params.lora_adapters avant chaque tentative de chargement serveur. Le contrôle compare le contexte destinataire de llama_set_adapters_lora au contexte cible. Le reçu est vérifié après prepare puis après la génération de contrôle. Aucun nouveau callback de calcul dans HX40. La garde !has_loras dans llama-graph.cpp peut rendre HX45/HX47 inéligibles, même pour la seule sortie. Ne pas supprimer cette garde sans audit du moteur.
+Reconstruire libmobiinfer.so et ses dépendances avec le build Android arm64 du fork, puis le harnais avec ces bibliothèques. Le binaire antérieur ne renvoie pas l’accusé R4 et le démarrage avec candidat sera refusé. Ne jamais ignorer ce refus. L’intégration n’utilise pas setResidualProjectionNative, qui cible une autre projection. Elle configure common_params.lora_adapters avant chaque tentative de chargement serveur. Le contrôle compare le contexte destinataire de llama_set_adapters_lora au contexte cible. Le reçu est vérifié après prepare puis après la génération de contrôle. Aucun nouveau callback de calcul dans HX40. Le supplément suivant distingue la tête seule des adaptateurs MoE.
 
-## Campagne avant tout essai de l’APK
+## HX45 et HX47 avec R4 en sortie
 
-Utiliser le [profiler Hexora figé](https://github.com/gat45/hexora/tree/1c031d702c1883603ab59df52be117474e299a26/runtime/qwen4_lora) et compiler hx-r4 avec les en-têtes et bibliothèques correspondant au fork. Le script vérifie les empreintes des trois sources et consigne celle du binaire via campaign.py. Python 3 et NumPy sur l’appareil avec accès autorisé au pack et aux bibliothèques. Garder le pack immuable. Ne pas faire tourner deux moteurs en parallèle. Prendre un répertoire privé inexistant, des tokens de référence et le nombre de slots validé pour le téléphone.
+Ne pas réutiliser l’ancienne sonde à cb_eval, même avec une entrée de cache HTP. Elle peut modifier les splits du scheduler. Le nouveau binaire probe_ns.cpp utilise les sorties publiques de llama_decode après synchronisation et ne demande aucun callback de calcul. Ne pas positionner HEXORA_TRACE_TOP8. Le supplément neutralise aussi le sélecteur natif flag40 du vieux callback. La commande Android de trace top8 historique ne constitue donc plus une preuve de couverture.
+
+Après application du patch R4 précédent, générer le supplément depuis les sources réelles du fork qui contiennent déjà HX45 et HX47. overlay.py lit uniquement les trois fichiers C++ actifs. Il refuse les ancres absentes ou ambiguës et crée un nouveau diff, sans réécrire le patch UTF-16, les fichiers historiques ou les sauvegardes. Employer une nouvelle copie de travail et un chemin de diff inédit.
 
 ~~~sh
-python3 native/qwen4-r4/profile.py "$HEXORA" "$PROBE" "$PACK" "$R4" "$TOKENS" "$NEW_OUT" "$SLOTS"
+python3 native/qwen4-r4/overlay.py "$FORK" "$NEW_DIFF"
+git -C "$FORK" apply --check "$NEW_DIFF"
+git -C "$FORK" apply "$NEW_DIFF"
 ~~~
 
-Six processus séparés, largeurs 1 et 2, référence, candidat, restauration. Comparaison exacte des sorties FFN des 40 couches et HC sur préfixe imposé, contrôle des logits contre le delta attendu, du top-1 et de la KL, mesure du débit instrumenté et du pic RSS. Le rapport profile-r4.json n’est créé que si tous les contrôles passent. Les traces restent privées. Tester aussi des dialogues libres, les outils, les acquis et des corrections inédites. Ce profilage ne mesure pas directement le débit de l’APK. Un résultat favorable ne déclenche aucune activation.
+Compiler les deux options HEXORA_HX45 et HEXORA_HX47 du moteur. Refaire le build du moteur et de l’APK après les deux patches. En ligne de commande, depuis native/qwen4-r4, CXX désigne le compilateur Android arm64 et LIB le répertoire des bibliothèques de ce même build. Utiliser le [dépôt Hexora figé](https://github.com/gat45/hexora/tree/1c031d702c1883603ab59df52be117474e299a26/runtime/qwen4_lora) pour q4.py uniquement.
+
+~~~sh
+"$CXX" -std=c++17 -O2 -I"$FORK/include" -I"$FORK/ggml/include" probe_ns.cpp -L"$LIB" -lllama -lggml -lggml-base -o hx-r4-ns
+python3 test_routes.py
+PYTHONPATH="$HEXORA/runtime/qwen4_lora" python3 test_profile.py
+~~~
+
+### Chemins relus
+
+- llama-graph.cpp amont c84713d8, lignes 1267–1296. Le produit LoRA est ajouté sur correspondance du poids. Le facteur éventuel w_s reste appliqué. La tête finale n’est pas modifiée par le supplément.
+- Lignes 1973–2010. La présence globale d’adaptateurs influence aussi les décisions de split et de recouvrement en amont. L’exception est donc locale à build_moe_ffn et conserve la recherche des noms canoniques des vues .dec. Elle exige Qwen4exp, un adaptateur non conditionnel, une seule entrée output.weight, la tête non liée, A et B FP32 de rang 4, alpha 4, échelle 1 et les dimensions de la tête. Les cas mixtes gardent les restrictions existantes.
+- Patch OEM décodé, lignes 3527–3538 et 3563–3582. Les gardes de format, routage, couche zéro, rang des experts, exclusivité des fenêtres et géométrie restent en place. HX45 shadow et HX47 serial62 ou mix62 se sélectionnent séparément via HEXORA_HX45. Ne pas interpréter une éligibilité comme une preuve d’exécution.
+- Lignes 3432–3479. L’ancien ask=true pour ffn_moe_topk est neutralisé par la configuration du contexte. Aucun nouveau nœud, aucune barrière supplémentaire de scheduler. Le coût des copies et des journaux subsiste.
+- llama-moe-slot.cpp, map_custom et map_custom_lookahead. Copie des IDs avant process et des slots après. Pour HX47, six slots HTP et deux rangs GPU, trace du rapprochement après merge. Le chemin HX45 exige le résultat de comparaison du rang 7. Les autres routes non instrumentées entraînent un refus de couverture. Les poids flottants du routeur ne sont pas des entrées du mapping. Aucun pointeur de graphe conservé pour tenter de les récupérer plus tard.
+
+### Campagne de diagnostic
+
+Utiliser Python 3 et NumPy sur l’appareil avec accès autorisé au pack stabilisé, aux bibliothèques et au périphérique. Les fichiers de jetons comprennent préfixe et suite de référence protégée. Ne pas exécuter deux moteurs en parallèle. Le lanceur place lui-même les variables du mode dans le processus fils. Les chemins de sortie privés doivent être neufs.
+
+~~~sh
+for mode in shadow serial62 mix62
+do
+  python3 profile.py "$HEXORA" ./hx-r4-ns "$PACK" "$R4" "$TOKENS" "$RUN-$mode" "$SLOTS" "$mode" || exit 1
+done
+~~~
+
+Le binaire précédent refuse la nouvelle signature --no-split-v1. Pour chaque mode, six processus distincts testent référence, candidat et retour à la référence pour une puis deux lignes. Vérifier également les logs de placement HTP du moteur et les éventuels replis. Le fichier profile-r4.json est réservé aux campagnes complètes. L’oracle exige exactement 40 couches par ligne, le même top-8 ordonné à préfixe imposé, des slots distincts par ligne, les preuves shadow ou GPU et les logits originaux après restauration. Les indices physiques ne sont pas comparés entre processus. Un même ID logique peut être hébergé dans un autre slot. Seuils exploratoires sur candidat, même top-1, KL ≤ 0,0001 et baisse de log-probabilité de la cible protégée ≤ 0,0000001. Tester séparément les acquis en dialogue libre. Les temps sont instrumentés et ne mesurent pas le débit de production. Aucune activation automatique. Contrairement à l’ancienne sonde, cette passe ne prétend pas comparer les activations FFN, le mélange HC, les poids du routeur ou le delta analytique XAB.
 
 ## Sélection réservée au test local
 
@@ -33,3 +64,5 @@ Le format accepté est le GGUF FP32 canonique de q4.export, cible output.weight,
 ## Vérifications réalisées
 
 Contrôle git apply sur les deux sources publiques IPADS-SAI/Mobiinfer-Android du 29 décembre, avec main observé à c84713d8. Tests des ajouts C++ avec serveur simulé et UBSan. Tests synthétiques du lecteur R4, de la capture, de l’oracle et du calcul des écarts. Le fork local exact, le SDK Android, le CPH2747 et ses poids réels restent nécessaires pour valider la compilation, les délais de démarrage et les performances réelles.
+
+Supplément du 29 décembre. Compilation objet de probe_ns.cpp avec les en-têtes publics, test C++ UBSan check.cpp avec structures simulées et vrais descripteurs GGML, génération et git apply --check sur assemblage de sources publiques et extraits OEM actifs. Tests synthétiques des six combinaisons mode et largeur, 36 refus et 18 passages simulés du lanceur. Aucun résultat matériel revendiqué.
