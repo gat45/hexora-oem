@@ -1,0 +1,60 @@
+--- a/Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp
++++ b/Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp
+@@ -2182,7 +2182,30 @@
+         impl->params.enable_reasoning =
+             impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
+         impl->apply_server_baseline_sampling(impl->params.sampling);
++        const char * hx_path = std::getenv("HEXORA_R4_PATH");
++        const bool hx_r4 = hx_path && *hx_path;
++        if (hx_r4) {
++            // Retry can retain a previous model's adapter pointer. Recreate by value.
++            auto & entries = impl->params.lora_adapters;
++            if (!entries.empty() && (entries.size() != 1 || entries.front().path != hx_path)) {
++                return { false, elapsed_ms_since(attempt_tp) };
++            }
++            common_adapter_lora_info entry{};
++            entry.path = hx_path;
++            entry.scale = 1.0f;
++            entries.assign(1, entry);
++            impl->params.lora_init_without_apply = false;
++            unsetenv("HEXORA_R4_ACK");
++            unsetenv("HEXORA_R4_CONTEXT");
++        }
+         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
++        if (ok && hx_r4) {
++            const auto * target = impl->server->get_llama_context();
++            const char * attached = std::getenv("HEXORA_R4_CONTEXT");
++            if (!target || !attached || std::to_string(reinterpret_cast<uintptr_t>(target)) != attached) {
++                return { false, elapsed_ms_since(attempt_tp) };
++            }
++        }
+         if (ok && has_mmproj) {
+             impl->vision_htp.store(impl->params.mmproj_use_gpu, std::memory_order_release);
+         }
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1545,7 +1545,23 @@
+         scales.push_back(la.scale);
+     }
+ 
+-    llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
++    const int hx_rc = llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
++    const char * hx_path = getenv("HEXORA_R4_PATH");
++    if (hx_path && *hx_path) {
++        const auto key = std::to_string(reinterpret_cast<uintptr_t>(ctx));
++        const char * owner = getenv("HEXORA_R4_CONTEXT");
++        if (!owner || key == owner) {
++            if (hx_rc == 0 && lora.size() == 1 && lora.front().ptr &&
++                lora.front().path == hx_path && lora.front().scale == 1.0f) {
++                const std::string stable_path(hx_path);
++                if (!owner) setenv("HEXORA_R4_CONTEXT", key.c_str(), 1);
++                const char * ack = getenv("HEXORA_R4_ACK");
++                if (!ack || stable_path != ack) setenv("HEXORA_R4_ACK", stable_path.c_str(), 1);
++            } else if (owner) {
++                unsetenv("HEXORA_R4_ACK");
++            }
++        }
++    }
+ }
+ 
+ struct llama_model_params common_model_params_to_llama(common_params & params) {
