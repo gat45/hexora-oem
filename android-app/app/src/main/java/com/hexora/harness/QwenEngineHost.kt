@@ -144,10 +144,20 @@ object QwenEngineHost {
                 sb.append("Content-Length: ").append(bytes.size).append("\r\n")
             }
             sb.append("\r\n")
-            val out = sock.getOutputStream()
-            out.write(sb.toString().toByteArray(Charsets.UTF_8))
-            if (bytes.isNotEmpty()) out.write(bytes)
-            out.flush()
+            val writeWatch = Thread({
+                try {
+                    Thread.sleep(5000L)
+                    try { sock.close() } catch (_: Throwable) {}
+                } catch (_: InterruptedException) {}
+            }, "rawHttp-write-watch").apply { isDaemon = true; start() }
+            try {
+                val out = sock.getOutputStream()
+                out.write(sb.toString().toByteArray(Charsets.UTF_8))
+                if (bytes.isNotEmpty()) out.write(bytes)
+                out.flush()
+            } finally {
+                writeWatch.interrupt()
+            }
             val inp = BufferedInputStream(sock.getInputStream())
             val statusLine = rawReadLine(inp) ?: throw java.io.EOFException("reponse HTTP vide")
             val parts = statusLine.split(" ")

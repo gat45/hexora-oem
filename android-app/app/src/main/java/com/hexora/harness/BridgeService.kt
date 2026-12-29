@@ -331,7 +331,12 @@ class BridgeService : Service() {
                 sendStatusAndClose(socket, "503 Service Unavailable", "delai absolu depasse")
                 return
             }
-            val timer = closer.schedule({ runCatching { socket.close() } }, remaining, TimeUnit.MILLISECONDS)
+            val timer = closer.schedule({
+                runCatching { socket.close() }
+                if (path == "/qwen/complete") {
+                    runCatching { QwenProcessClient.cancelGeneration(applicationContext) }
+                }
+            }, remaining, TimeUnit.MILLISECONDS)
             if (long) {
                 try {
                     longOps.execute { runOwned(socket, timer, totalDeadline, method, path, args) }
