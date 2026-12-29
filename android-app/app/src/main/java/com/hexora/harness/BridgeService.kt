@@ -175,14 +175,20 @@ class BridgeService : Service() {
     }
 
     private fun sendStatusAndClose(client: Socket, status: String, message: String) {
-        runCatching {
+        val watchdog = runCatching {
+            closer.schedule({ runCatching { client.close() } }, 2000L, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+        try {
             val msg = message.toByteArray(Charsets.UTF_8)
             val out = client.getOutputStream()
             out.write("HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
             out.write(msg)
             out.flush()
+        } catch (_: Exception) {
+        } finally {
+            watchdog?.cancel(false)
+            try { client.close() } catch (_: Exception) {}
         }
-        try { client.close() } catch (_: Exception) {}
     }
 
     private fun startServer() {
@@ -1593,10 +1599,14 @@ class BridgeService : Service() {
     // MobiInfer (/data/user/0/com.mobiinfer.demo.dev/files/models) sans copie de 31 Go.
     private fun rootExecGlobal(cmd: String, timeoutMs: Long): String {
         val b64 = android.util.Base64.encodeToString(cmd.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
-        val out = rootExec("echo $b64 | base64 -d | nsenter -t 1 -m -- /system/bin/sh", timeoutMs)
+        val budget = timeoutMs.coerceAtLeast(1L)
+        val deadline = SystemClock.elapsedRealtime() + budget
+        val out = rootExec("echo $b64 | base64 -d | nsenter -t 1 -m -- /system/bin/sh", budget)
         if (out.contains("nsenter: inaccessible") || out.contains("nsenter: not found") || out.contains("No such file or directory") && out.contains("nsenter")) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return "Erreur su : timeout $budget ms (nsenter indisponible)"
             Log.w(TAG, "nsenter indisponible, repli su -mm")
-            return rootExec("su -mm -c \"echo $b64 | base64 -d | /system/bin/sh\"", timeoutMs)
+            return rootExec("su -mm -c \"echo $b64 | base64 -d | /system/bin/sh\"", remaining)
         }
         return out
     }

@@ -123,6 +123,7 @@ object QwenEngineHost {
      * crashait en SIGSEGV pendant HX45 shadow rows=2, tombstones 00/01).
      */
     private class RawHttp(val code: Int, val body: String)
+    private const val RAW_HTTP_MAX_BODY = 8 * 1024 * 1024
 
     private fun rawHttp(port: Int, method: String, path: String, body: String = "",
                         headers: Map<String, String> = emptyMap(),
@@ -165,29 +166,53 @@ object QwenEngineHost {
                 }
             }
             val raw = java.io.ByteArrayOutputStream()
-            onFirstByte?.invoke()
+            var firstNotified = false
+            fun notifyFirst() {
+                if (!firstNotified) { firstNotified = true; onFirstByte?.invoke() }
+            }
+            fun writeCapped(buf: ByteArray, off: Int, len: Int) {
+                if (raw.size() + len > RAW_HTTP_MAX_BODY)
+                    throw java.io.IOException("reponse HTTP trop grande (> $RAW_HTTP_MAX_BODY o)")
+                raw.write(buf, off, len)
+            }
             if (chunked) {
                 while (true) {
-                    val sizeLine = rawReadLine(inp) ?: break
+                    val sizeLine = rawReadLine(inp) ?: throw java.io.EOFException("taille de chunk manquante")
                     val sizeHex = sizeLine.substringBefore(';').trim()
                     val n = sizeHex.toIntOrNull(16) ?: throw java.io.IOException("chunk invalide: $sizeLine")
-                    if (n == 0) break
+                    if (n < 0) throw java.io.IOException("chunk negatif")
+                    if (n == 0) {
+                        // Consommer les trailers jusqu'a la ligne vide.
+                        while (true) {
+                            val tr = rawReadLine(inp) ?: break
+                            if (tr.isEmpty()) break
+                        }
+                        break
+                    }
+                    if (n > RAW_HTTP_MAX_BODY - raw.size())
+                        throw java.io.IOException("chunk trop grand")
                     val buf = ByteArray(n)
                     var got = 0
                     while (got < n) {
                         val r = inp.read(buf, got, n - got)
                         if (r < 0) throw java.io.EOFException("chunk tronque")
+                        if (r > 0) notifyFirst()
                         got += r
                     }
                     raw.write(buf)
-                    rawReadLine(inp) // CRLF de fin de chunk
+                    val crlf = rawReadLine(inp)
+                    if (crlf == null || crlf.isNotEmpty())
+                        throw java.io.IOException("CRLF de fin de chunk manquant")
                 }
             } else if (contentLength >= 0) {
+                if (contentLength > RAW_HTTP_MAX_BODY)
+                    throw java.io.IOException("Content-Length trop grand: $contentLength")
                 val buf = ByteArray(contentLength)
                 var got = 0
                 while (got < contentLength) {
                     val r = inp.read(buf, got, contentLength - got)
                     if (r < 0) throw java.io.EOFException("corps HTTP tronque ($got/$contentLength)")
+                    if (r > 0) notifyFirst()
                     got += r
                 }
                 raw.write(buf, 0, got)
@@ -196,7 +221,8 @@ object QwenEngineHost {
                 while (true) {
                     val r = inp.read(buf)
                     if (r < 0) break
-                    raw.write(buf, 0, r)
+                    notifyFirst()
+                    writeCapped(buf, 0, r)
                 }
             }
             return RawHttp(code, raw.toString("UTF-8"))
@@ -712,7 +738,7 @@ object QwenEngineHost {
                 if (line.isEmpty() || line.startsWith("#") || !line.contains('=')) return@forEach
                 val k = line.substringBefore('=').trim()
                 val v = line.substringAfter('=').trim()
-                if (!Regex("^(GGML_HEXAGON_|LLAMA_MOE_|HEXORA_)[A-Z0-9_]+$").matches(k)) return@forEach
+                if (!Regex("^(GGML_HEXAGON_|LLAMA_MOE_|HEXORA_|MOBIINFER_)[A-Z0-9_]+$").matches(k)) return@forEach
                 try {
                     android.system.Os.setenv(k, v, true)
                     Log.i(TAG, "debug env $k=$v")

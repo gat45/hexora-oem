@@ -228,8 +228,11 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
   }
   const minted = strict ? Math.max(1, Math.min(128, Number(provider.maxTokens) || 128)) : (provider.maxTokens || 768);
   const temp = Number(provider.temperature ?? 0.6);
-  if (!Number.isFinite(temp) || temp <= 0 || temp > 2) {
-    throw new Error('Temperature invalide : valeur > 0 et <= 2 requise (0 refuse par le pont Qwen4).');
+  const qwen4Provider = /:8080\b/.test(String(provider.baseUrl || '')) || /qwen4/i.test(String(provider.model || ''));
+  if (!Number.isFinite(temp) || temp < 0 || temp > 2 || (qwen4Provider && temp <= 0)) {
+    throw new Error(qwen4Provider
+      ? 'Temperature invalide Qwen4 : valeur > 0 et <= 2 requise (0 refuse par le pont).'
+      : 'Temperature invalide : valeur entre 0 et 2 requise.');
   }
   const body = {
     model: provider.model || 'local',
@@ -286,12 +289,19 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
-        for (const line of lines) {
+        for (let li = 0; li < lines.length; li++) {
+          const line = lines[li];
           const trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
           const payload = trimmed.slice(5).trim();
           if (!payload) continue;
-          if (payload === '[DONE]') { sawDone = true; break outer; }
+          if (payload === '[DONE]') {
+            for (let ri = li + 1; ri < lines.length; ri++) {
+              if (lines[ri].trim()) throw new Error('Flux SSE : donnees apres [DONE]');
+            }
+            sawDone = true;
+            break outer;
+          }
           let chunk;
           try {
             chunk = JSON.parse(payload);
@@ -328,6 +338,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
         }
       }
       if (!sawDone) throw new Error('Flux SSE incomplet : marqueur [DONE] absent');
+      buffer += decoder.decode();
       if (buffer.trim()) throw new Error(`Flux SSE tronque : fragment sans fin de ligne (${buffer.slice(0, 80)})`);
     } finally {
       try { await reader.cancel(); } catch {}
