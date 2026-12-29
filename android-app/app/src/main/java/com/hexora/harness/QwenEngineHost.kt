@@ -52,6 +52,7 @@ object QwenEngineHost {
     // puis load sans rappeler init). Le libérer (shutdown) seulement à la fin du processus.
     private var cachedEngine: com.mobiinfer.demo.LlamaEngine? = null
     private var cachedInitDone = false
+    @Volatile private var activeR4 = ""
     @Volatile private var hasSuccessfulLoad = false
     private var engineGeneration = -1
     private class StopResult(val latch: CountDownLatch, val report: AtomicReference<String>)
@@ -559,6 +560,7 @@ object QwenEngineHost {
                         detail = "nettoyage: $report"
                     }
                     stats = ""
+                    activeR4 = ""
                 }
                 sr.latch.countDown()
             }
@@ -610,6 +612,8 @@ object QwenEngineHost {
         val e = synchronized(lock) { engine }
         val o = JSONObject()
         o.put("engine_loaded", e != null)
+        o.put("lora_r4_sha256", activeR4)
+        o.put("lora_r4_confirmed", activeR4.isNotEmpty() && System.getenv("HEXORA_R4_ACK")?.endsWith("/" + activeR4 + ".gguf") == true)
         o.put("vision_loaded", synchronized(lock) { visionLoadedGeneration == engineGeneration && engineGeneration >= 0 })
         o.put("generation", generation)
         if (e == null) return o.toString()
@@ -747,6 +751,7 @@ object QwenEngineHost {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("#") || !line.contains('=')) return@forEach
                 val k = line.substringBefore('=').trim()
+                if (k.startsWith("HEXORA_R4_")) return@forEach
                 val v = line.substringAfter('=').trim()
                 if (!Regex("^(GGML_HEXAGON_|LLAMA_MOE_|HEXORA_|MOBIINFER_)[A-Z0-9_]+$").matches(k)) return@forEach
                 try {
@@ -800,6 +805,10 @@ object QwenEngineHost {
         // "chaud" ; une simple init backend ne suffit pas.
         val reloadAttempt = hasSuccessfulLoad
         try {
+            activeR4 = ""
+            state = "vérification LoRA R4"
+            val r4 = R4Session.configure(context, model, experts, reloadAttempt) { cancelled(gen) }
+            if (cancelled(gen)) return
             state = "chargement bibliothèques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val firstInit = cachedEngine == null || !cachedInitDone
@@ -889,6 +898,7 @@ object QwenEngineHost {
             Log.i(TAG, "prepare OK en ${System.currentTimeMillis() - t1} ms")
             if (cancelled(gen)) return
 
+            r4?.verify()
             state = "démarrage API locale"
             // API locale protegee par une cle par processus (pas d'acces anonyme sur loopback).
             val apiKey = ensureLocalApiKey(context)
@@ -915,6 +925,9 @@ object QwenEngineHost {
                         state = "échec génération de contrôle: $warmErr"
                         Log.e(TAG, state)
                     } else {
+                        r4?.verify()
+                        activeR4 = r4?.digest.orEmpty()
+                        if (r4 != null) stats += "\nlora_r4_sha256=" + r4.digest
                         success = true
                         hasSuccessfulLoad = true
                         state = "prêt (port $port, génération de contrôle OK)"
