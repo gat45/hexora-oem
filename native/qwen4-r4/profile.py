@@ -1,39 +1,71 @@
-"""Invoke the pinned Hexora instrumented profiler, no activation or edits to installed assets."""
+"""Separate Q4_0 probe, no HTP eval callback. Never launches the legacy probe ABI."""
 from pathlib import Path
 import hashlib,sys,subprocess,json,os
-
-def report(lines):
-    arms={}
-    for line in lines:
-        if not line.startswith('{'):continue
-        row=json.loads(line)
-        key=(row['width'],row['arm'])
-        assert_key=key not in arms and row['layers']==40 and 0<row['instrumented_tok_s']<float('inf')
-        if not assert_key: raise ValueError('incomplete or duplicate measurement')
-        arms[key]=row
-    if len(arms)!=6 or not lines or lines[-1]!='PASS protected prefix only; no promotion':
-        raise ValueError('oracle not complete')
-    result=[]
-    for width in [1,2]:
-        base,cand,restore=[arms[width,k]['instrumented_tok_s'] for k in ('base','candidate','restore')]
-        result.append(dict(width=width,base=base,candidate=cand,restore=restore,
-                           candidate_pct=100*(cand/base-1),restore_drift_pct=100*(restore/base-1),
-                           peak_rss_kib=arms[width,'candidate']['rss_peak_kib']))
-    return result
+from routes import routes,compare,require
 
 def main():
-    if len(sys.argv)!=8:sys.exit('profile.py HEXORA_ROOT PROBE PACK R4 TOKENS NEW_OUT SLOTS')
-    root,probe,pack,adapter,tokens,out,slots=sys.argv[1:]
+    if len(sys.argv)!=9:sys.exit('profile.py HEXORA_ROOT PROBE_NS PACK R4 TOKENS NEW_OUT SLOTS shadow|serial62|mix62')
+    root,probe,pack,adapter,tokens,out,slots,mode=sys.argv[1:]
+    require(mode in ('shadow','serial62','mix62'),'select one backend')
     os.umask(0o077)
     src=Path(root)/'runtime/qwen4_lora'
-    hashes={'campaign.py':'ea30260d6b482950e727af2e9a6d74e78b1ad41d82a5732714827ed220545899',
-            'q4.py':'e908cbdda1b356393304253235fb38dc2014f207e8c089490daafbe6adcf2aee',
-            'probe.cpp':'11fb787edbc6d6db5958f1547b3c3c65b96d6aa978c7a82b75cc83008708222c'}
-    for name,h in hashes.items():
-        if hashlib.sha256((src/name).read_bytes()).hexdigest()!=h:raise ValueError(name)
-    cmd=[sys.executable,'-B',src/'campaign.py',probe,pack,adapter,tokens,out,'--slots',slots]
-    run=subprocess.run(cmd,stdout=subprocess.PIPE,text=True,check=True)
-    data=report(run.stdout.splitlines())
-    with (Path(out)/'profile-r4.json').open('x') as f:json.dump(data,f,indent=2)
-    print(json.dumps(data,indent=2))
+    require(hashlib.sha256((src/'q4.py').read_bytes()).hexdigest()=='e908cbdda1b356393304253235fb38dc2014f207e8c089490daafbe6adcf2aee','unexpected q4.py')
+    sys.path.insert(0,str(src))
+    from q4 import digest,identity,header,np,gate,logp
+    pack,probe,out=map(Path,(pack,probe,out))
+    out.mkdir(mode=0o700)
+    info=identity(pack)
+    require(info['stride']==1769472,'Q4_0 only')
+    v=info['v']
+    model=pack/'models/qwen4-les-hexagon.gguf'
+    experts=pack/'experts-htp-tiled'
+    if not experts.exists():experts=model.parent/experts.name
+    manifest=experts/'manifest.json'
+    ids=list(map(int,Path(tokens).read_text().split()))
+    require(2<=len(ids)<=4096 and min(ids)>=0 and max(ids)<v,'ids')
+    pinned=out/'tokens'
+    pinned.write_text(' '.join(map(str,ids)))
+    candidate=out/'candidate.gguf'
+    require(Path(adapter).stat().st_size<=32*1024*1024,'adapter')
+    candidate.write_bytes(Path(adapter).read_bytes())
+    m,t,_=header(candidate)
+    require(m['hexora.bundle_sha256']==info['bundle'] and m['adapter.lora.alpha']==4,'identity')
+    require(t['output.weight.lora_a'][0]==(2048,4) and t['output.weight.lora_b'][0]==(4,v),'R4')
+    info.update(adapter=digest(candidate),manifest=digest(manifest),tokens=digest(pinned),probe=digest(probe),mode=mode)
+    (out/'identity.json').write_text(json.dumps(info))
+    env=dict(os.environ,LLAMA_MOE_HTP_PACKED_DIR=str(experts.resolve()),HEXORA_OPENCL='1',
+             HEXORA_HX45=mode,HEXORA_SLOT_ORACLE='1')
+    for k in ('HEXORA_TRACE_TOP8','HEXORA_HX45_SKIP_WRITE','HEXORA_HX45_NO_EXEC','HEXORA_R4_PATH','HEXORA_R4_ACK','HEXORA_R4_CONTEXT'):
+        env.pop(k,None)
+    summary=[]
+    for width in (1,2):
+        folder=out/str(width)
+        folder.mkdir()
+        perf={}
+        for arm in ('base','candidate','restore'):
+            cmd=[probe.resolve(),model,manifest,info['bundle'],candidate if arm=='candidate' else '-',
+                 pinned,str(width),slots,folder/arm,'--no-split-v1']
+            logfile=folder/(arm+'.log')
+            with logfile.open('x') as log:
+                subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True,env=env,timeout=3600)
+            rows,perf[arm]=routes(logfile.read_text(errors='replace').splitlines(),width,len(ids),mode,arm=='candidate')
+            if arm=='base':gold=rows
+            else:compare(gold,rows)
+        changed=False
+        for j in range(len(ids)):
+            z,c,r=[np.fromfile(folder/k/f'{j}.z',dtype='<f4').astype(float)[None,:] for k in ('base','candidate','restore')]
+            require(all(x.size==v and np.isfinite(x).all() for x in (z,c,r)),'logits')
+            require(np.array_equal(z,r),f'restore {j}')
+            changed |= bool(np.any(z!=c))
+            require(z.argmax()==c.argmax(),f'top1 {j}')
+            lp=logp(z)
+            require((np.exp(lp)*(lp-logp(c))).sum()<=1e-4,f'KL {j}')
+            if j+1<len(ids):require(gate(z,c,np.array([ids[j+1]])),f'protected {j}')
+        require(changed,'no measurable effect')
+        speed=lambda k:perf[k]['instrumented_tok_s']
+        summary.append(dict(width=width,mode=mode,layers=40,measurements=perf,
+            candidate_pct=100*(speed('candidate')/speed('base')-1),
+            restore_drift_pct=100*(speed('restore')/speed('base')-1)))
+    with (out/'profile-r4.json').open('x') as f:json.dump(summary,f,indent=2)
+    print(json.dumps(summary,indent=2))
 if __name__=='__main__':main()
