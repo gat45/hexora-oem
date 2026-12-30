@@ -4,6 +4,7 @@ def require(ok,msg):
     if not ok: raise ValueError(msg)
 
 def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
+    require(width in (1,2) and 1<=total<=4096 and mode in ('shadow','serial62','mix62'),'geometry')
     require(slots_capacity>=8 and slots_capacity<=256,'capacities')
     maps={};gpu={};shadow={};epochs=[];times=[];eligible=False
     last_key=None
@@ -17,7 +18,7 @@ def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
             times.append((i,n,us,rss))
         if 'HX45 shadow ' in line:
             m=re.search(r'HX45 shadow layer=(\d+) rank=7 row=(\d+) id=(\d+) slot=(\d+) '
-                        r'max_abs=([^ ]+) rel_l2=([^ ]+) weight_write_bytes=(\d+)',line)
+                        r'max_abs=([^ ]+) rel_l2=([^ ]+) weight_write_bytes=(\d+)(?=\s|$)',line)
             require(bool(m),'malformed shadow')
             layer,row=map(int,m.group(1,2))
             id_,slot=map(int,m.group(3,4))
