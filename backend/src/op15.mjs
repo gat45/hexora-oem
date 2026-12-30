@@ -18,7 +18,8 @@ const SCRIPT = [
   "echo '@@DEVFREQ'", 'for d in /sys/class/devfreq/*; do echo "$(basename $d) cur=$(cat $d/cur_freq 2>/dev/null) max=$(cat $d/max_freq 2>/dev/null) load=$(cat $d/load 2>/dev/null)"; done',
   "echo '@@THERMAL'", 'for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>/dev/null)=$(cat $z/temp 2>/dev/null)=$(cat $z/policy 2>/dev/null)"; done',
   "echo '@@BAT'", "dumpsys battery | grep -E 'level|status|temperature|voltage|scale|health'",
-  "echo '@@STO'", 'df -k 2>/dev/null',
+  // Dans l'espace de montage global, df peut nommer /data d'apres un montage lie (module Magisk) : ligne explicite.
+  "echo '@@STO'", "df -k /data 2>/dev/null | awk 'NR==2 {$NF=\"/data\"; print}'", 'df -k 2>/dev/null',
   "echo '@@PROCS'", 'ps -A -o PID,RSS,NAME 2>/dev/null',
 ].join('\n');
 
@@ -386,7 +387,7 @@ export async function runTerminal(adb, cmd, useRoot = false) {
   if (useRoot) {
     output = await adb.rootShell(clean, { timeout: 20000 });
   } else {
-    output = await adb.shell(clean);
+    output = await (adb.userShell ? adb.userShell(clean) : adb.shell(clean));
   }
   return { ok: true, output: String(output ?? '').slice(0, 16000), durationMs: Date.now() - started, root: Boolean(useRoot) };
 }

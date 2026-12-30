@@ -49,6 +49,12 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+/** Texte d'un message : chaine, ou liste {text, image_url} quand une image est jointe. */
+function messageText(content) {
+  if (Array.isArray(content)) return content.filter((c) => c && c.type === 'text').map((c) => c.text || '').join('\n');
+  return String(content ?? '');
+}
+
 function mdToHtml(src) {
   const blocks = [];
   let text = escapeHtml(src).replace(/```(\w*)\n?([\s\S]*?)```/g, (_m, _lang, code) => {
@@ -138,13 +144,13 @@ function hideEmpty() {
   if (empty) empty.remove();
 }
 
-function addUserBubble(text, index = null, isLast = false) {
+function addUserBubble(text, index = null, isLast = false, hasImage = false) {
   const el = document.createElement('div');
   el.className = 'msg user';
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
   const txt = document.createElement('div');
-  txt.innerHTML = escapeHtml(text).replace(/\n/g, '<br>');
+  txt.innerHTML = escapeHtml(hasImage ? `${text}\n🖼 image jointe` : text).replace(/\n/g, '<br>');
   bubble.appendChild(txt);
   if (index != null) {
     const actions = document.createElement('div');
@@ -526,7 +532,13 @@ async function sendMessage(text) {
   }
   hideEmpty();
   addUserBubble(shown);
-  const id = await ensureSession();
+  let id;
+  try {
+    id = await ensureSession();
+  } catch (e) {
+    addError(`Message non envoyé : ${e.message}`);
+    return;
+  }
   await runStream(`/api/sessions/${id}/messages`, body);
 }
 
@@ -581,7 +593,7 @@ function renderSessionMessages(session) {
     if (m.role === 'assistant' && m.content) lastAssistant = i;
   });
   list.forEach((m, i) => {
-    if (m.role === 'user') addUserBubble(m.content || '', i, i === lastUser);
+    if (m.role === 'user') addUserBubble(messageText(m.content), i, i === lastUser, Array.isArray(m.content) && m.content.some((c) => c?.type === 'image_url'));
     else if (m.role === 'assistant' && m.content) addAssistantBubble(m.content, { canRegenerate: i === lastAssistant && !session.pending, metrics: m.metrics || null });
     else if (m.role === 'tool') {
       const info = callInfo.get(m.tool_call_id) || { toolId: 'outil', args: {} };
@@ -851,10 +863,13 @@ async function saveGmailConfig() {
   if (msg) msg.textContent = 'Réglages Gmail enregistrés. Clique sur Connecter Gmail.';
 }
 
-function connectGmail() {
-  const cid = $('#gmail-client-id').value.trim();
-  if (!cid) { alert('Renseigne le Client ID et le Client Secret puis Enregistrer.'); return; }
-  window.open('/api/gmail/auth', '_blank', 'noopener');
+async function connectGmail() {
+  try {
+    const st = await api('/api/gmail/status');
+    if (!st.configured) { alert('Renseigne le Client ID et le Client Secret puis Enregistrer.'); return; }
+    const { url } = await api('/api/gmail/auth?json=1');
+    window.open(url, '_blank', 'noopener');
+  } catch (e) { alert(e.message); }
 }
 
 async function loadMcpServers() {
@@ -1253,8 +1268,9 @@ function applyModelState() {
 async function startModelDownload(id) {
   const m = modelState.models.find((x) => x.id === id);
   if (!m) return;
-  if (modelState.freeBytes != null && modelState.freeBytes < m.totalBytes + 128 * 1024 * 1024) {
-    alert(`Espace insuffisant : ${fmtBytes(m.totalBytes)} requis, ${fmtBytes(modelState.freeBytes)} libres sur ${modelState.root}.`);
+  const needed = Math.max(0, m.totalBytes - (Number(m.installedBytes) || 0));
+  if (modelState.freeBytes != null && modelState.freeBytes < needed + 128 * 1024 * 1024) {
+    alert(`Espace insuffisant : ${fmtBytes(needed)} requis, ${fmtBytes(modelState.freeBytes)} libres sur ${modelState.root}.`);
     return;
   }
   if (!confirm(`Télécharger ${m.name} (${fmtBytes(m.totalBytes)}) ?\n\nTéléchargement long (plusieurs Go) sur ton réseau, vers ${modelState.root}/${m.id}. Reprise et vérification SHA-256 automatiques.`)) return;
@@ -1665,14 +1681,19 @@ function updateSpeakBtn() {
 }
 
 function speakText(text) {
-  if (!state.tts || !('speechSynthesis' in window)) return;
+  if (!state.tts) return;
   try {
-    speechSynthesis.cancel();
     const clean = String(text || '')
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/[#*`_>]/g, ' ')
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
       .slice(0, 1200);
+    if (!('speechSynthesis' in window)) {
+      // WebView Android : pas de Web Speech API, lecture par le TTS natif du téléphone.
+      api('/api/oem/speak', { method: 'POST', body: JSON.stringify({ text: clean }) }).catch(() => {});
+      return;
+    }
+    speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(clean);
     u.lang = 'fr-FR';
     speechSynthesis.speak(u);

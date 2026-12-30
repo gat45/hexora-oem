@@ -117,12 +117,14 @@ export function createHarness(options = {}) {
       }
 
       if (pathname.startsWith('/api/')) {
-        if (token) {
+        // Le retour OAuth vient du navigateur (sans jeton) : il est protege par le parametre state a usage unique.
+        const oauthReturn = method === 'GET' && pathname === '/api/gmail/callback';
+        if (token && !oauthReturn) {
           const auth = req.headers.authorization || '';
           const supplied = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (url.searchParams.get('token') || '');
           if (supplied !== token) return sendJson(res, 401, { error: 'token requis' });
         }
-        return await handleApi({ req, res, url, pathname, method, store, tools, agent, adb });
+        return await handleApi({ req, res, url, pathname, method, store, tools, agent, adb, token });
       }
 
       // Fichiers de captures produits par les outils (proteges par le jeton si actif).
@@ -161,7 +163,7 @@ export function createHarness(options = {}) {
 let op15Cache = { at: 0, data: null };
 let healthCache = { at: 0, val: null };
 
-async function handleApi({ req, res, url, pathname, method, store, tools, agent, adb }) {
+async function handleApi({ req, res, url, pathname, method, store, tools, agent, adb, token }) {
   // --- sante ---
   if (method === 'GET' && pathname === '/api/health') {
     const now = Date.now();
@@ -405,7 +407,7 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
   const confirmMatch = pathname.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)\/confirm$/);
   if (method === 'POST' && confirmMatch) {
     const body = await readJson(req);
-    return sseRun((emit) => agent.confirm(confirmMatch[1], body.approve === true, emit));
+    return sseRun((emit, signal) => agent.confirm(confirmMatch[1], body.approve === true, emit, { signal }));
   }
   const regenMatch = pathname.match(/^\/api\/sessions\/([A-Za-z0-9_-]+)\/regenerate$/);
   if (method === 'POST' && regenMatch) {
@@ -418,7 +420,7 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
   }
   if (method === 'POST' && pathname === '/api/sessions/confirm') {
     const body = await readJson(req);
-    return sseRun((emit) => agent.confirm(body.sessionId, body.approve === true, emit));
+    return sseRun((emit, signal) => agent.confirm(body.sessionId, body.approve === true, emit, { signal }));
   }
 
   // --- automatisations / routines ---
@@ -578,6 +580,30 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
     }
   }
 
+  // --- TTS natif via le pont : la WebView Android n'expose pas speechSynthesis ---
+  if (method === 'POST' && pathname === '/api/oem/speak') {
+    const body = await readJson(req);
+    const text = String(body.text || '').trim().slice(0, 1200);
+    if (!text) return sendJson(res, 400, { ok: false, error: 'texte vide' });
+    const bridge = (process.env.NATIVE_BRIDGE_URL || 'http://127.0.0.1:8790').replace(/\/+$/, '');
+    try {
+      const r = await fetch(`${bridge}/oem/speak`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.NATIVE_BRIDGE_TOKEN ? { 'X-Hexora-Token': process.env.NATIVE_BRIDGE_TOKEN } : {}),
+        },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(200000),
+      });
+      const txt = (await r.text()).trim();
+      const ok = r.ok && /^Texte lu/.test(txt);
+      return sendJson(res, 200, { ok, text: txt, error: ok ? '' : txt });
+    } catch (e) {
+      return sendJson(res, 503, { ok: false, error: `TTS indisponible : ${e.message}` });
+    }
+  }
+
   // --- notes locales : GET/POST /api/notes, DELETE /api/notes/:id ---
   if (method === 'GET' && pathname === '/api/notes') {
     return sendJson(res, 200, store.read('notes', []).slice().reverse());
@@ -664,6 +690,7 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
   }
   if (method === 'GET' && pathname === '/api/gmail/auth') {
     try {
+      if (url.searchParams.get('json') === '1') return sendJson(res, 200, { url: tools.gmail.authUrl() });
       res.writeHead(302, { Location: tools.gmail.authUrl() });
       return res.end();
     } catch (e) {
@@ -673,12 +700,20 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
   if (method === 'GET' && pathname === '/api/gmail/callback') {
     const code = url.searchParams.get('code') || '';
     const state = url.searchParams.get('state') || '';
+    // Avec jeton (app Android), le navigateur externe n'est pas authentifie : page simple au lieu de l'interface.
+    const page = (message) => {
+      const safe = String(message).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Hexora</title><p>${safe}</p>`);
+    };
     try {
       if (!code) throw new Error(url.searchParams.get('error') || 'code OAuth absent');
       await tools.gmail.exchange(code, state);
+      if (token) return page('Gmail connecté. Tu peux revenir dans Hexora.');
       res.writeHead(302, { Location: '/?view=engines&gmail=ok' });
       return res.end();
     } catch (e) {
+      if (token) return page(`Connexion Gmail échouée : ${e.message}`);
       res.writeHead(302, { Location: `/?view=engines&gmail=error&msg=${encodeURIComponent(e.message)}` });
       return res.end();
     }
@@ -775,12 +810,35 @@ async function handleMcp(req, res, { tools }) {
   return fail(-32601, `Methode non supportee : ${method}`);
 }
 
+/** Automatisations en cours, par magasin : une generation peut durer plus que la periode du ticker (30 s). */
+const runningAutomations = new WeakMap();
+
+/** Applique une mise a jour sur l'etat relu du disque, pour ne pas ecraser une modification concurrente. */
+function patchAutomation(store, id, patch) {
+  const list = store.read('automations', []);
+  const cur = list.find((x) => x.id === id);
+  if (!cur) return;
+  Object.assign(cur, patch);
+  store.write('automations', list);
+}
+
 /** Execute une automatisation tout de suite (cree une session dediee, retourne le resume). */
 export async function runAutomationNow(harness, id) {
-  const { store, agent } = harness;
-  const list = store.read('automations', []);
-  const a = list.find((x) => x.id === id);
+  const { store } = harness;
+  const a = store.read('automations', []).find((x) => x.id === id);
   if (!a) return null;
+  if (!runningAutomations.has(store)) runningAutomations.set(store, new Set());
+  const running = runningAutomations.get(store);
+  if (running.has(id)) return { ok: false, busy: true, sessionId: '', text: '', error: 'automatisation deja en cours', pending: false };
+  running.add(id);
+  try {
+    return await executeAutomation(harness, a);
+  } finally {
+    running.delete(id);
+  }
+}
+
+async function executeAutomation({ store, agent }, a) {
   // Purge : conserve au plus 40 sessions d'automatisation (les plus anciennes supprimees).
   try {
     const autoSessions = agent.listSessions().filter((s) => String(s.title || '').startsWith('Auto · ')).sort((x, y) => x.updatedAt - y.updatedAt);
@@ -804,11 +862,12 @@ export async function runAutomationNow(harness, id) {
     { provider: a.provider },
   );
   const now = Date.now();
-  a.lastRunAt = now;
-  a.nextRunAt = now + (a.intervalMinutes || 60) * 60000;
-  a.lastResult = (error || text || (pending ? 'Action en attente de confirmation' : '')).slice(0, 300);
-  a.lastSessionId = session.id;
-  store.write('automations', list);
+  patchAutomation(store, a.id, {
+    lastRunAt: now,
+    nextRunAt: now + (a.intervalMinutes || 60) * 60000,
+    lastResult: (error || text || (pending ? 'Action en attente de confirmation' : '')).slice(0, 300),
+    lastSessionId: session.id,
+  });
   return { ok: !error, sessionId: session.id, text: text.slice(0, 1000), error, pending };
 }
 
@@ -824,14 +883,12 @@ export async function runDueAutomations(harness) {
       console.error(`[automation] ${a.name} : ${e.message}`);
       // Avance l'echeance pour eviter une boucle de retry toutes les 30 s.
       try {
-        const list = harness.store.read('automations', []);
-        const cur = list.find((x) => x.id === a.id);
-        if (cur) {
-          cur.lastRunAt = Date.now();
-          cur.nextRunAt = cur.lastRunAt + (cur.intervalMinutes || 60) * 60000;
-          cur.lastResult = `Erreur : ${e.message}`.slice(0, 300);
-          harness.store.write('automations', list);
-        }
+        const now = Date.now();
+        patchAutomation(harness.store, a.id, {
+          lastRunAt: now,
+          nextRunAt: now + (a.intervalMinutes || 60) * 60000,
+          lastResult: `Erreur : ${e.message}`.slice(0, 300),
+        });
       } catch { /* ignore */ }
     }
   }
@@ -852,6 +909,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const harness = createHarness();
   await harness.pluginsReady;
   await harness.tools.refreshToolkit().catch(() => {});
+  // Outils des serveurs MCP enregistres : sans cela ils manquent apres un redemarrage. Non bloquant.
+  harness.tools.refreshMcp().catch(() => {});
   const timer = startAutomationRunner(harness);
   harness.server.listen(port, host, () => {
     console.log(`Hexora Harness backend + frontend : http://${host}:${port}`);

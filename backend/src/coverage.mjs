@@ -20,8 +20,9 @@ export function classifySource({ manifest, loadedDirs, source }) {
 
 export function retrievalVerdict({ manifest, loadedDirs, source, hits }) {
   const cls = classifySource({ manifest, loadedDirs, source });
-  if (cls.status !== 'SOURCE_PRESENTE') return { verdict: cls.status, ...cls, hits: Array.isArray(hits) ? hits.length : 0 };
-  const n = Array.isArray(hits) ? hits.length : 0;
+  // Accepte la liste des resultats ou leur nombre (outil rag_coverage).
+  const n = Array.isArray(hits) ? hits.length : Math.max(0, Math.trunc(Number(hits)) || 0);
+  if (cls.status !== 'SOURCE_PRESENTE') return { verdict: cls.status, ...cls, hits: n };
   return {
     verdict: n > 0 ? 'RESULTAT_TROUVE' : 'RECHERCHE_SANS_RESULTAT',
     ...cls,

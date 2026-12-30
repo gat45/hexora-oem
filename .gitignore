@@ -1,0 +1,15 @@
+node_modules/
+data/
+*.log
+.DS_Store
+Thumbs.db
+
+android-app/app/build/
+android-app/build/
+android-app/.gradle/
+android-app/.kotlin/
+android-app/local.properties
+
+android-app/app/src/main/assets/nodelibs/
+android-app/app/src/main/jniLibs/
+android-app/app/src/main/assets/harness/

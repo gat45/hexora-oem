@@ -387,7 +387,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     }
   }
   if (truncated) toolCalls = [];
-  if (content && !provider.stream) onDelta(content);
+  if (content && (!provider.stream || strict)) onDelta(content);
 
   const durationMs = Date.now() - started;
   let tokensPerSecond = timingTps;

@@ -23,7 +23,22 @@ class QwenProcessService : Service() {
         isDaemon = true
         start()
     }
-    private val handler = Handler(worker.looper) { msg -> handle(msg); true }
+    // Demarrage, arret et chargement vision peuvent durer des dizaines de secondes : ils restent ordonnes
+    // entre eux sur leur propre thread, sans bloquer l'etat, l'annulation ni la lecture de la cle.
+    private val lifecycle = HandlerThread("qwen-ipc-lifecycle").apply {
+        isDaemon = true
+        start()
+    }
+    private val lifecycleHandler = Handler(lifecycle.looper) { msg -> handle(msg); true }
+    private val handler = Handler(worker.looper) { msg ->
+        when (msg.what) {
+            // Copie obligatoire : le message d'origine est recycle au retour de ce rappel.
+            QwenIpc.MSG_ENSURE_STARTED, QwenIpc.MSG_ENSURE_VISION, QwenIpc.MSG_STOP ->
+                lifecycleHandler.sendMessage(Message.obtain(msg))
+            else -> handle(msg)
+        }
+        true
+    }
     private val messenger = Messenger(handler)
 
     override fun onCreate() {
@@ -42,6 +57,7 @@ class QwenProcessService : Service() {
         Log.i(tag, "service :qwen detruit pid=${Process.myPid()}")
         try { QwenEngineHost.stop() } catch (_: Throwable) {}
         worker.quitSafely()
+        lifecycle.quitSafely()
         super.onDestroy()
     }
 

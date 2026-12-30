@@ -91,13 +91,8 @@ function extractTitle(html) {
 }
 
 async function fetchWithTimeout(url, opts, timeoutMs = 8000) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...opts, signal: ac.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  // Le delai couvre aussi la lecture du corps : un serveur qui se fige apres les en-tetes ne bloque pas l'agent.
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
 }
 
 /** Telecharge une page avec re-verification SSRF a chaque redirection et lecture bornee. */

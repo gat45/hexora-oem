@@ -20,6 +20,10 @@ import { classifySource, retrievalVerdict } from './coverage.mjs';
 const MAX_RESULT = 8000;
 const truncate = (s, n = MAX_RESULT) => (s.length > n ? `${s.slice(0, n)}… [tronqué]` : s);
 const sq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+// En mode protocole texte (Qwen4), tous les arguments arrivent en chaines : "true" doit valoir true.
+const isTrue = (v) => v === true || String(v).toLowerCase() === 'true';
+// Comparaison sans accents ni casse : "température" doit activer le mot-cle "temperature".
+const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 // --- Pont natif Android (AICore / AI Unit) : contrat HTTP local, ex. app hote sur le telephone ---
 const bridgeBase = () => (process.env.NATIVE_BRIDGE_URL || 'http://127.0.0.1:8790').replace(/\/+$/, '');
@@ -149,11 +153,21 @@ export class ToolRegistry {
     if (notification) return null;
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const text = await res.text();
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status} : ${text.slice(0, 200)}`);
+    if (!res.ok) {
+      const err = new Error(`MCP HTTP ${res.status} : ${text.slice(0, 200)}`);
+      err.status = res.status;
+      throw err;
+    }
     let data = null;
     if (ct.includes('text/event-stream')) {
-      const line = text.split(/\r?\n/).find((l) => l.startsWith('data:'));
-      if (line) data = JSON.parse(line.slice(5).trim());
+      // Le flux peut contenir des notifications avant la reponse : retenir le message portant notre id.
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        let parsed;
+        try { parsed = JSON.parse(line.slice(5).trim()); } catch { continue; }
+        if (parsed?.id === msg.id) { data = parsed; break; }
+      }
+      if (!data) throw new Error(`MCP ${method} : reponse absente du flux SSE`);
     } else {
       data = text ? JSON.parse(text) : null;
     }
@@ -213,7 +227,9 @@ export class ToolRegistry {
           try {
             return await this.invokeMcp(cur, t.name, args || {});
           } catch (e) {
-            // une session expiree est reinitialisee une fois
+            // Seule une session expiree (404, ou 400 sans session valide) est rejouee une fois : rejouer
+            // apres une erreur d'outil ou un delai depasse executerait l'action deux fois.
+            if (e.status !== 404 && e.status !== 400) throw e;
             const fresh = { ...cur, sessionId: '' };
             await this.mcpRpc(fresh, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hexora-harness', version: '1.0.0' } });
             await this.mcpRpc(fresh, 'notifications/initialized', {}, { notification: true }).catch(() => {});
@@ -454,13 +470,13 @@ export class ToolRegistry {
       }
       if (avail.ok) all.push(tool);
     }
-    const q = String(query || '').toLowerCase();
+    const q = fold(query);
     if (!q) return all;
     const matched = all.filter((t) => {
       if (pinned.has(t.id)) return true;
       if (q.includes(t.id)) return true;
       const words = [...t.id.split('_'), ...(TOOL_KEYWORDS[t.id] || [])];
-      return words.some((w) => w.length > 2 && q.includes(w));
+      return words.some((w) => w.length > 2 && q.includes(fold(w)));
     });
     return matched.some((t) => !pinned.has(t.id)) ? matched : all;
   }
@@ -568,9 +584,9 @@ export class ToolRegistry {
       },
       execute: async ({ query, as_of, include_history, kind }) => {
         const all = this.store.read('memory', []);
-        const hits = searchMemoryCore(all, query, { asOf: as_of, includeHistory: include_history, kind }).slice(0, 10);
+        const hits = searchMemoryCore(all, query, { asOf: as_of, includeHistory: isTrue(include_history), kind }).slice(0, 10);
         const cov = memoryCoverage(all);
-        return formatMemoryHits(hits, { query, coverage: cov, includeHistory: include_history === true });
+        return formatMemoryHits(hits, { query, coverage: cov, includeHistory: isTrue(include_history) });
       },
     });
 
@@ -985,7 +1001,8 @@ export class ToolRegistry {
         const file = path.join(dir, `shot-${Date.now()}.png`);
         const buf = await this.adb.screencap();
         fs.writeFileSync(file, buf);
-        return `Capture enregistree : ${file} (${buf.length} octets)`;
+        // L'URL /files/screenshots/... permet a l'interface d'afficher la capture.
+        return `Capture enregistree : ${file} (${buf.length} octets) — /files/screenshots/${path.basename(file)}`;
       },
     });
 
@@ -1064,7 +1081,7 @@ export class ToolRegistry {
         if (!this.allowShell) return { ok: false, reason: 'ALLOW_SHELL=1 requis' };
         return adbAvail();
       },
-      execute: async ({ cmd }) => truncate(String(await this.adb.shell(String(cmd)))),
+      execute: async ({ cmd }) => truncate(String(await (this.adb.userShell ? this.adb.userShell(String(cmd)) : this.adb.shell(String(cmd))))),
     });
 
     // --- Controle Android avance ---
@@ -1801,10 +1818,10 @@ export class ToolRegistry {
         const a = String(action || '').toLowerCase();
         const t = String(target || '').replace(/[^A-Za-z0-9_.| -]/g, '').slice(0, 80);
         let cmd;
-        if (a === 'kallsyms') cmd = t ? `grep -c ${t} /proc/kallsyms 2>/dev/null; grep ${t} /proc/kallsyms 2>/dev/null | head -5` : 'wc -l /proc/kallsyms; head -8 /proc/kallsyms';
-        else if (a === 'dmesg') cmd = `dmesg | grep -iE ${t || 'error|fail|warn'} | tail -25`;
+        if (a === 'kallsyms') cmd = t ? `grep -c -e ${sq(t)} /proc/kallsyms 2>/dev/null; grep -e ${sq(t)} /proc/kallsyms 2>/dev/null | head -5` : 'wc -l /proc/kallsyms; head -8 /proc/kallsyms';
+        else if (a === 'dmesg') cmd = `dmesg | grep -iE -e ${sq(t || 'error|fail|warn')} | tail -25`;
         else if (a === 'remoteproc') cmd = 'for r in /sys/class/remoteproc/remoteproc*; do echo $(basename $r) name=$(cat $r/name 2>/dev/null) state=$(cat $r/state 2>/dev/null); done';
-        else if (a === 'iomem') cmd = 'grep -iE dma|iommu|smmu /proc/iomem | head -30';
+        else if (a === 'iomem') cmd = `grep -iE 'dma|iommu|smmu' /proc/iomem | head -30`;
         else if (a === 'modules') cmd = 'ls /sys/module | head -40';
         else if (a === 'version') cmd = 'uname -a; cat /proc/version; cat /proc/cmdline';
         else throw new Error('action invalide (kallsyms|dmesg|remoteproc|iomem|modules|version)');
