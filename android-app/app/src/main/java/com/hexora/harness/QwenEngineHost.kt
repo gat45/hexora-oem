@@ -1,4 +1,4 @@
-package com.hexora.harness
+﻿package com.hexora.harness
 
 import android.content.Context
 import android.util.Log
@@ -15,13 +15,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Héberge le moteur d'inférence Qwen4 cloné (MobiInfer) dans le process de notre app.
+ * HÃ©berge le moteur d'infÃ©rence Qwen4 clonÃ© (MobiInfer) dans le process de notre app.
  *
- * Cycle de vie sérialisé sur un exécuteur dédié (un seul thread natif) :
- * - décision d'état ET publication de la tâche sont faites sous le même verrou (ordre FIFO garanti) ;
- * - stop() planifie la libération (stopLocalApi, unload, shutdown) APRÈS toute tâche en cours ;
- * - en cas d'échec ou d'arrêt demandé pendant le chargement, l'état natif est toujours libéré ;
- * - l'identité GGUF + l'inventaire/plages des experts sont validés avant tout chargement.
+ * Cycle de vie sÃ©rialisÃ© sur un exÃ©cuteur dÃ©diÃ© (un seul thread natif) :
+ * - dÃ©cision d'Ã©tat ET publication de la tÃ¢che sont faites sous le mÃªme verrou (ordre FIFO garanti) ;
+ * - stop() planifie la libÃ©ration (stopLocalApi, unload, shutdown) APRÃˆS toute tÃ¢che en cours ;
+ * - en cas d'Ã©chec ou d'arrÃªt demandÃ© pendant le chargement, l'Ã©tat natif est toujours libÃ©rÃ© ;
+ * - l'identitÃ© GGUF + l'inventaire/plages des experts sont validÃ©s avant tout chargement.
  */
 object QwenEngineHost {
     private const val TAG = "HexoraQwen"
@@ -48,8 +48,8 @@ object QwenEngineHost {
     @Volatile private var poisonReason: String = ""
     private var generation = 0
     private var engine: com.mobiinfer.demo.LlamaEngine? = null
-    // Singleton natif conservé entre stop/start (comme l'app officielle : unload -> Initialized,
-    // puis load sans rappeler init). Le libérer (shutdown) seulement à la fin du processus.
+    // Singleton natif conservÃ© entre stop/start (comme l'app officielle : unload -> Initialized,
+    // puis load sans rappeler init). Le libÃ©rer (shutdown) seulement Ã  la fin du processus.
     private var cachedEngine: com.mobiinfer.demo.LlamaEngine? = null
     private var cachedInitDone = false
     @Volatile private var hasSuccessfulLoad = false
@@ -242,9 +242,9 @@ object QwenEngineHost {
     }
 
     fun status(): String = buildString {
-        val head = if (state.startsWith("prêt")) {
+        val head = if (state.startsWith("prÃªt")) {
             val live = localApiReady(LOCAL_API_PORT)
-            if (live == null) state else "défaillant: API locale non prête ($live)"
+            if (live == null) state else "dÃ©faillant: API locale non prÃªte ($live)"
         } else state
         append(head)
         if (detail.isNotBlank()) append('\n').append(detail)
@@ -252,7 +252,7 @@ object QwenEngineHost {
         if (stats.isNotBlank()) append('\n').append(stats)
     }
 
-    /** Interroge /v1/status : null si prêt, sinon motif. */
+    /** Interroge /v1/status : null si prÃªt, sinon motif. */
     private fun localApiReady(port: Int): String? {
         return try {
             val headers = if (localApiKey.isNotEmpty()) mapOf("Authorization" to "Bearer $localApiKey") else emptyMap()
@@ -264,7 +264,7 @@ object QwenEngineHost {
         } catch (e: Exception) { "${e.javaClass.simpleName}: ${e.message}" }
     }
 
-    /** Génération de contrôle minimale (SSE, 1 jeton) après démarrage de l'API. */
+    /** GÃ©nÃ©ration de contrÃ´le minimale (SSE, 1 jeton) aprÃ¨s dÃ©marrage de l'API. */
     private fun warmupGeneration(port: Int): String? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         var phase = "build"
@@ -306,7 +306,7 @@ object QwenEngineHost {
                 }
             }
             if (!sawDone) "flux SSE interrompu sans [DONE]"
-            else if (content.isEmpty()) "génération vide"
+            else if (content.isEmpty()) "gÃ©nÃ©ration vide"
             else null
         } catch (e: Exception) {
             Log.e(TAG, "HX34 warmup failure phase=$phase ms=${android.os.SystemClock.elapsedRealtime()-t0} events=$events type=${e.javaClass.simpleName}")
@@ -314,7 +314,7 @@ object QwenEngineHost {
         }
     }
 
-    /** Démarre le moteur une seule fois (idempotent), sérialisé avec stop(). */
+    /** DÃ©marre le moteur une seule fois (idempotent), sÃ©rialisÃ© avec stop(). */
     fun ensureStarted(context: Context) {
         val app = context.applicationContext
         synchronized(lock) {
@@ -329,11 +329,11 @@ object QwenEngineHost {
             stopRequested = false
             generation += 1
             val gen = generation
-            state = "démarrage"
+            state = "dÃ©marrage"
             detail = ""
             identity = ""
             stats = ""
-            // Publication sous le même verrou que la décision : l'ordre de la file suit l'état.
+            // Publication sous le mÃªme verrou que la dÃ©cision : l'ordre de la file suit l'Ã©tat.
             executor.execute {
                 try {
                     Thread.sleep(1500)
@@ -523,27 +523,27 @@ object QwenEngineHost {
         }
     }
 
-    /** Demande l'arrêt ; renvoie le résultat propre à cette demande (latch + rapport). */
+    /** Demande l'arrÃªt ; renvoie le rÃ©sultat propre Ã  cette demande (latch + rapport). */
     private fun requestStopLocked(): StopResult {
         stopRequested = true
         generation += 1
         val stopGen = generation
         started = false
-        if (!poisoned) state = "arrêt demandé"
+        if (!poisoned) state = "arrÃªt demandÃ©"
         val sr = StopResult(CountDownLatch(1), AtomicReference(""))
         currentStop = sr
-        // Publication sous le même verrou que la décision (ordre FIFO avec start/cancel).
+        // Publication sous le mÃªme verrou que la dÃ©cision (ordre FIFO avec start/cancel).
         executor.execute {
             val e: com.mobiinfer.demo.LlamaEngine? = synchronized(lock) {
                 val cur = engine
-                // Ne retirer que le moteur qui n'appartient pas à une génération plus récente.
+                // Ne retirer que le moteur qui n'appartient pas Ã  une gÃ©nÃ©ration plus rÃ©cente.
                 if (cur != null && engineGeneration <= stopGen) {
                     engine = null
                     engineGeneration = -1
                     cur
                 } else null
             }
-            val report = if (e != null) cleanupNative(e) else "OK (aucun moteur chargé)"
+            val report = if (e != null) cleanupNative(e) else "OK (aucun moteur chargÃ©)"
             sr.report.set(report)
             synchronized(lock) {
                 if (!report.startsWith("OK")) {
@@ -555,7 +555,7 @@ object QwenEngineHost {
                         state = "empoisonne: redemarrage dans ce processus interdit"
                         detail = poisonReason
                     } else {
-                        state = "arrêté"
+                        state = "arrÃªtÃ©"
                         detail = "nettoyage: $report"
                     }
                     stats = ""
@@ -570,13 +570,13 @@ object QwenEngineHost {
         synchronized(lock) { requestStopLocked() }
     }
 
-    /** Arrêt synchrone optionnel (route /qwen/stop avec wait_ms) : attend et renvoie le bilan des 3 étapes. */
+    /** ArrÃªt synchrone optionnel (route /qwen/stop avec wait_ms) : attend et renvoie le bilan des 3 Ã©tapes. */
     fun stopAndWait(timeoutMs: Long): String {
         val sr = synchronized(lock) { requestStopLocked() }
         val done = try { sr.latch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) {
             Thread.currentThread().interrupt(); false
         }
-        return if (done) "arrêt terminé : ${sr.report.get()}" else "arrêt en cours (délai ${timeoutMs} ms dépassé)"
+        return if (done) "arrÃªt terminÃ© : ${sr.report.get()}" else "arrÃªt en cours (dÃ©lai ${timeoutMs} ms dÃ©passÃ©)"
     }
 
     private fun cancelled(gen: Int): Boolean = stopRequested || generation != gen
@@ -585,13 +585,13 @@ object QwenEngineHost {
         val errors = mutableListOf<String>()
         visionLoadedGeneration = -1
         try { e.stopLocalApiNative() } catch (t: Throwable) { errors += "stopLocalApi=${t.javaClass.simpleName}:${t.message}" }
-        // Cycle officiel de rechargement : stopLocalApi + unload -> état Initialized ; le backend
-        // et l'instance LlamaEngine sont conservés pour un load ultérieur dans le même processus.
+        // Cycle officiel de rechargement : stopLocalApi + unload -> Ã©tat Initialized ; le backend
+        // et l'instance LlamaEngine sont conservÃ©s pour un load ultÃ©rieur dans le mÃªme processus.
         try { e.unload() } catch (t: Throwable) { errors += "unload=${t.javaClass.simpleName}:${t.message}" }
         return if (errors.isEmpty()) "OK (stopLocalApi, unload)" else "ERREURS: ${errors.joinToString("; ")}"
     }
 
-    /** Annule la génération en cours sans arrêter le moteur ; vérifie la génération à l'exécution. */
+    /** Annule la gÃ©nÃ©ration en cours sans arrÃªter le moteur ; vÃ©rifie la gÃ©nÃ©ration Ã  l'exÃ©cution. */
     fun cancelGeneration() {
         synchronized(lock) {
             val e = engine ?: return
@@ -605,7 +605,7 @@ object QwenEngineHost {
         }
     }
 
-    /** Relevé structuré actualisé à la demande (sans secret) : stats MoE, perf, télémétrie API. */
+    /** RelevÃ© structurÃ© actualisÃ© Ã  la demande (sans secret) : stats MoE, perf, tÃ©lÃ©mÃ©trie API. */
     fun telemetry(): String {
         val e = synchronized(lock) { engine }
         val o = JSONObject()
@@ -622,11 +622,11 @@ object QwenEngineHost {
     }
 
     fun resetTelemetry(): String {
-        val e = synchronized(lock) { engine } ?: return "moteur non chargé"
+        val e = synchronized(lock) { engine } ?: return "moteur non chargÃ©"
         val errs = mutableListOf<String>()
         try { e.resetPerformanceStatsNative() } catch (t: Throwable) { errs += "perf:${t.message}" }
         try { e.resetLocalApiTelemetryNative() } catch (t: Throwable) { errs += "api:${t.message}" }
-        return if (errs.isEmpty()) "compteurs réinitialisés" else "erreurs: ${errs.joinToString("; ")}"
+        return if (errs.isEmpty()) "compteurs rÃ©initialisÃ©s" else "erreurs: ${errs.joinToString("; ")}"
     }
 
     /** Active la trace de routage MoE (JSONL par couche/expert) et/ou la sonde TOP8 (logcat HX40). */
@@ -670,7 +670,7 @@ object QwenEngineHost {
         }
     }
 
-    /** Résumé de la dernière trace de routage MoE : couches 0..39 vues, experts routés, événements. */
+    /** RÃ©sumÃ© de la derniÃ¨re trace de routage MoE : couches 0..39 vues, experts routÃ©s, Ã©vÃ©nements. */
     fun handoffTraceSummary(context: Context): String {
         val out = JSONObject()
         try {
@@ -781,10 +781,10 @@ object QwenEngineHost {
             synchronized(lock) {
                 if (generation == gen) {
                     started = false
-                    if (!stopRequested) state = "modèle invalide: $check"
+                    if (!stopRequested) state = "modÃ¨le invalide: $check"
                 }
             }
-            Log.e(TAG, "validation modèle: $check")
+            Log.e(TAG, "validation modÃ¨le: $check")
             return
         }
         identity = check
@@ -800,7 +800,7 @@ object QwenEngineHost {
         // "chaud" ; une simple init backend ne suffit pas.
         val reloadAttempt = hasSuccessfulLoad
         try {
-            state = "chargement bibliothèques"
+            state = "chargement bibliothÃ¨ques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val firstInit = cachedEngine == null || !cachedInitDone
             val eng = cachedEngine ?: com.mobiinfer.demo.LlamaEngine().also { cachedEngine = it }
@@ -822,7 +822,7 @@ object QwenEngineHost {
                 cachedInitDone = true
                 if (cancelled(gen)) return
             } else {
-                state = "réutilisation backend initialisé"
+                state = "rÃ©utilisation backend initialisÃ©"
             }
             try { eng.nativeSetCacheDir(cacheDir.absolutePath) } catch (_: Throwable) {}
             val backend = runCatching { eng.nativeGetActiveBackend() }.getOrDefault("?")
@@ -838,16 +838,16 @@ object QwenEngineHost {
             eng.setDmaPaceModeNative(0)
             try { eng.setResidualProjectionNative("", 0.0f) } catch (_: Throwable) {}
 
-            state = "chargement modèle"
+            state = "chargement modÃ¨le"
             // HEXORA_NO_DRAFT=1 permet de desactiver le draft/speculatif (experimental ;
             // le chemin sans draft du runtime peut bloquer le prefill, donc desactive par defaut).
             val noDraft = System.getenv("HEXORA_NO_DRAFT") ?: "0"
-            // Seuil issu du balayage complet 3 repetitions (docs/20) : 0.90 meilleur compromis
-            // debit median (11.36 / 15.87 tok/s) et demarrages 3/3. Surchargeable par HEXORA_DRAFT_P_MIN.
-            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN") ?: "0.90"
+            // Ne pas imposer 0.90 par defaut : laisser le seuil natif MobiInfer (0.30 Q4_0 cache <=140,
+            // 0.20 <=64, adaptatif) ; surcharge possible via HEXORA_DRAFT_P_MIN.
+            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN")
             try {
                 android.system.Os.setenv("HEXORA_NO_DRAFT", noDraft, true)
-                if (draftPMin.isNotEmpty()) android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true)
+                if (!draftPMin.isNullOrEmpty()) android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true) else android.system.Os.unsetenv("HEXORA_DRAFT_P_MIN")
             } catch (t: Throwable) {
                 // P28 : ne jamais ignorer silencieusement un echec de configuration native.
                 Log.e(TAG, "Os.setenv configuration draft: ${t.javaClass.simpleName}: ${t.message}")
@@ -856,7 +856,7 @@ object QwenEngineHost {
             val t0 = System.currentTimeMillis()
             val rc = eng.load(model.absolutePath, experts.absolutePath, MEMORY_BUDGET_MB, CONTEXT_SIZE)
             if (rc != 0) {
-                state = "échec load rc=$rc: ${runCatching { eng.lastErrorNative() }.getOrDefault("")}"
+                state = "Ã©chec load rc=$rc: ${runCatching { eng.lastErrorNative() }.getOrDefault("")}"
                 Log.e(TAG, state)
                 return
             }
@@ -878,18 +878,18 @@ object QwenEngineHost {
             }
             if (cancelled(gen)) return
 
-            state = "préparation"
+            state = "prÃ©paration"
             val t1 = System.currentTimeMillis()
             val prc = eng.prepare()
             if (prc != 0) {
-                state = "échec prepare rc=$prc: ${runCatching { eng.lastErrorNative() }.getOrDefault("")}"
+                state = "Ã©chec prepare rc=$prc: ${runCatching { eng.lastErrorNative() }.getOrDefault("")}"
                 Log.e(TAG, state)
                 return
             }
             Log.i(TAG, "prepare OK en ${System.currentTimeMillis() - t1} ms")
             if (cancelled(gen)) return
 
-            state = "démarrage API locale"
+            state = "dÃ©marrage API locale"
             // API locale protegee par une cle par processus (pas d'acces anonyme sur loopback).
             val apiKey = ensureLocalApiKey(context)
             val port = eng.startLocalApiWithHostNative("127.0.0.1", LOCAL_API_PORT, apiKey)
@@ -902,28 +902,28 @@ object QwenEngineHost {
                 stats = "api_port=$port api_port_natif=$apiPort api_bind=$bindHost api_cle_interne=$keyConfigured " +
                     "low_vmem=$lowVmem\nstats=$moe"
                 val statusErr = if (port != LOCAL_API_PORT || apiPort != port || bindHost != "127.0.0.1")
-                    "incohérence port/hôte (retour=$port natif=$apiPort bind=$bindHost)" else localApiReady(port)
+                    "incohÃ©rence port/hÃ´te (retour=$port natif=$apiPort bind=$bindHost)" else localApiReady(port)
                 if (cancelled(gen)) return
                 if (statusErr != null) {
-                    state = "échec vérification API: $statusErr"
+                    state = "Ã©chec vÃ©rification API: $statusErr"
                     Log.e(TAG, state)
                 } else {
-                    state = "vérification génération de contrôle"
+                    state = "vÃ©rification gÃ©nÃ©ration de contrÃ´le"
                     val warmErr = warmupGeneration(port)
                     if (cancelled(gen)) return
                     if (warmErr != null) {
-                        state = "échec génération de contrôle: $warmErr"
+                        state = "Ã©chec gÃ©nÃ©ration de contrÃ´le: $warmErr"
                         Log.e(TAG, state)
                     } else {
                         success = true
                         hasSuccessfulLoad = true
-                        state = "prêt (port $port, génération de contrôle OK)"
-                        Log.i(TAG, "Qwen4 prêt sur http://127.0.0.1:$port/v1")
+                        state = "prÃªt (port $port, gÃ©nÃ©ration de contrÃ´le OK)"
+                        Log.i(TAG, "Qwen4 prÃªt sur http://127.0.0.1:$port/v1")
                     }
                 }
             } else {
                 val err = runCatching { eng.lastErrorNative() }.getOrDefault("")
-                state = "échec API locale rc=$port $err".trim()
+                state = "Ã©chec API locale rc=$port $err".trim()
                 Log.e(TAG, state)
             }
         } catch (t: Throwable) {
@@ -943,7 +943,7 @@ object QwenEngineHost {
                     }
                     if (generation == gen) {
                         started = false
-                        if (!poisoned && state.startsWith("prêt")) state = "arrêté"
+                        if (!poisoned && state.startsWith("prÃªt")) state = "arrÃªtÃ©"
                     }
                     if ((reloadAttempt && !intentionalCancel) || cleanup.startsWith("ERREURS")) {
                         poisoned = true
@@ -953,19 +953,19 @@ object QwenEngineHost {
                         state = "empoisonne: redemarrage dans ce processus interdit"
                         detail = poisonReason
                         Log.e(TAG, "POISONED: $poisonReason")
-                    } else if (intentionalCancel && state.startsWith("prêt")) {
-                        state = "arrêté"
+                    } else if (intentionalCancel && state.startsWith("prÃªt")) {
+                        state = "arrÃªtÃ©"
                     }
                 }
             }
         }
     }
 
-    // ---------- Validation identité GGUF + inventaire/plages experts ----------
+    // ---------- Validation identitÃ© GGUF + inventaire/plages experts ----------
 
     private fun validateModel(model: File, experts: File): String {
         if (!model.isFile || model.length() < 1024L * 1024L) {
-            return "ERREUR modèle absent ou vide: ${model.absolutePath}"
+            return "ERREUR modÃ¨le absent ou vide: ${model.absolutePath}"
         }
         if (!experts.isDirectory) return "ERREUR dossier experts absent: ${experts.absolutePath}"
         val missing = (0 until EXPECTED_LAYERS).map { File(experts, "layer_%03d.bin".format(it)) }
@@ -987,7 +987,7 @@ object QwenEngineHost {
             val entries = m.optJSONArray("entries") ?: return "ERREUR manifest experts: entries absent"
             val layers = mutableSetOf<Int>()
             val families = mutableMapOf<Int, MutableSet<String>>()
-            // Disposition layer_major_expert : chaque famille est entrelacée par expert (stride).
+            // Disposition layer_major_expert : chaque famille est entrelacÃ©e par expert (stride).
             data class Tile(val fam: String, val off: Long, val len: Long, val stride: Long, val file: String)
             val tilesByLayer = mutableMapOf<Int, MutableList<Tile>>()
             for (i in 0 until entries.length()) {
@@ -999,7 +999,7 @@ object QwenEngineHost {
                 val off = e.optLong("repacked_offset", -1)
                 val len = e.optLong("exact_byte_length", -1)
                 val stride = e.optLong("expert_stride", -1)
-                if (fam.isBlank() || rf.isBlank() || off < 0 || len <= 0 || stride <= 0) return "ERREUR manifest experts: entrée $i incomplète"
+                if (fam.isBlank() || rf.isBlank() || off < 0 || len <= 0 || stride <= 0) return "ERREUR manifest experts: entrÃ©e $i incomplÃ¨te"
                 if (rf != "layer_%03d.bin".format(layer)) return "ERREUR manifest experts: fichier $rf inattendu pour couche $layer"
                 val f = File(experts, rf)
                 if (!f.isFile || f.length() != EXPECTED_LAYER_BYTES) return "ERREUR tuile experts taille: $rf"
@@ -1013,7 +1013,7 @@ object QwenEngineHost {
                 val ts = tilesByLayer[layer]?.sortedBy { it.off } ?: return "ERREUR tuiles couche $layer absentes"
                 if (ts.size != 3 || families[layer]?.size != 3) return "ERREUR familles couche $layer (${ts.size} tuiles)"
                 val stride = ts[0].stride
-                if (ts.any { it.stride != stride }) return "ERREUR stride incohérent couche $layer"
+                if (ts.any { it.stride != stride }) return "ERREUR stride incohÃ©rent couche $layer"
                 if (count.toLong() * stride != EXPECTED_LAYER_BYTES) return "ERREUR experts*stride couche $layer"
                 var expectedOff = 0L
                 for (t in ts) {
@@ -1047,7 +1047,7 @@ object QwenEngineHost {
 
     private fun readStr(i: InputStream): String {
         val n = readU64(i)
-        if (n < 0 || n > 8L * 1024 * 1024) throw EOFException("chaîne GGUF trop longue")
+        if (n < 0 || n > 8L * 1024 * 1024) throw EOFException("chaÃ®ne GGUF trop longue")
         val b = ByteArray(n.toInt())
         DataInputStream(i).readFully(b)
         return String(b, Charsets.UTF_8)
@@ -1141,3 +1141,4 @@ object QwenEngineHost {
         }
     }
 }
+
