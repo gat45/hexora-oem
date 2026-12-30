@@ -1,0 +1,69 @@
+Demarrages de com.hexora.harness, CPH2747, 2026-12-30, bras alternes
+bras C = bibliotheque DSP corrigee (57700555), T = temoin ; budget = LLAMA_MOE_CHUNK_BUDGET_CHUNKS, - = naturel
+serie;n;heure;bras;budget;resultat;generation_controle_ms;erreur
+vforce;0;13:21:13;T;116;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vforce;1;13:21:24;C;116;OK;2235;
+vforce;2;13:21:35;C;118;OK;2139;
+vforce;3;13:21:46;T;118;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vforce;4;13:21:55;C;120;OK;2002;
+vforce;5;13:22:05;C;121;OK;2000;
+vforce;6;13:22:17;T;120;MORT;;ESSAI ECARTE : fausse detection de mort (pidof vide), refait en vnat 0
+vforce;7;13:22:33;C;122;OK;2144;
+vforce;8;13:22:43;C;116;OK;1948;
+vforce;9;13:22:54;T;121;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vforce;10;13:23:03;C;118;OK;1849;
+vforce;11;13:23:13;C;120;OK;2016;
+vforce;12;13:23:24;T;122;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vforce;13;13:23:33;C;121;OK;1844;
+vforce;14;13:23:43;C;122;OK;1751;
+vforce;15;13:23:53;C;116;OK;2041;
+vforce;16;13:24:04;C;118;OK;1930;
+vforce;17;13:24:15;C;120;OK;1744;
+vforce;18;13:24:25;C;121;OK;2019;
+vforce;19;13:24:37;C;122;OK;1882;
+vnat;0;13:25:12;T;120;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;1;13:25:22;C;-;OK;1925;
+vnat;2;13:25:33;T;-;OK;2089;
+vnat;3;13:25:44;C;-;OK;1821;
+vnat;4;13:25:56;C;-;OK;1938;
+vnat;5;13:26:08;T;-;OK;1940;
+vnat;6;13:26:21;C;-;OK;2066;
+vnat;7;13:26:34;C;-;OK;1930;
+vnat;8;13:26:47;T;-;OK;2055;
+vnat;9;13:27:01;C;-;OK;1934;
+vnat;10;13:27:14;C;-;OK;1888;
+vnat;11;13:27:27;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;12;13:27:39;C;-;OK;1862;
+vnat;13;13:27:52;C;-;OK;2118;
+vnat;14;13:28:05;T;-;OK;1947;
+vnat;15;13:28:18;C;-;OK;2051;
+vnat;16;13:28:32;C;-;OK;2024;
+vnat;17;13:28:46;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;18;13:28:58;C;-;OK;1821;
+vnat;19;13:29:10;C;-;OK;1980;
+vnat;20;13:29:23;T;-;OK;1988;
+vnat;21;13:29:36;C;-;OK;1980;
+vnat;22;13:29:49;C;-;OK;1802;
+vnat;23;13:30:02;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;24;13:30:15;C;-;OK;1943;
+vnat;25;13:30:28;C;-;OK;2139;
+vnat;26;13:30:42;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;27;13:30:54;C;-;OK;2293;
+vnat;28;13:31:08;C;-;OK;1962;
+vnat;29;13:31:22;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;30;13:31:35;C;-;OK;2206;
+vnat;31;13:31:49;C;-;OK;2126;
+vnat;32;13:32:02;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;33;13:32:15;C;-;OK;2017;
+vnat;34;13:32:29;C;-;OK;2056;
+vnat;35;13:32:43;T;-;OK;2040;
+vnat;36;13:32:57;C;-;OK;2185;
+vnat;37;13:33:12;C;-;OK;2103;
+vnat;38;13:33:28;T;-;MORT_WORKER;;Inference stopped; reload the model. MoE expert id is out of range
+vnat;39;13:33:42;C;-;OK;1816;
+vnat;40;13:33:59;C;-;OK;1858;
+vnat;41;13:34:15;T;-;OK;2147;
+vnat;42;13:34:31;C;-;OK;1968;
+vnat;43;13:34:46;C;-;OK;2035;
+vnat;44;13:35:01;T;-;OK;2151;
+vnat;45;13:35:18;C;-;OK;2158;
