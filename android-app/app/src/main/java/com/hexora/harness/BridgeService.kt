@@ -155,7 +155,8 @@ class BridgeService : Service() {
         running = false
         closing.set(true)
         try { lifecycleIO.shutdownNow() } catch (_: Throwable) {}
-        try { QwenProcessClient.stop(applicationContext, 0) } catch (_: Throwable) {}
+        // Ne pas attendre ici : onDestroy est sur le thread principal (risque d'ANR).
+        QwenProcessClient.requestStop()
         try { backendProcess?.destroy() } catch (_: Exception) {}
         backendProcess = null
         runCatching {
@@ -731,7 +732,11 @@ class BridgeService : Service() {
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
                     if (payload == "[DONE]") { sawDone = true; break }
-                    val d = try { JSONObject(payload) } catch (_: Exception) { continue }
+                    if (payload.isEmpty()) continue
+                    // Un evenement illisible signifie du texte perdu : echec explicite, pas une reponse incomplete.
+                    val d = try { JSONObject(payload) } catch (_: Exception) {
+                        throw java.io.IOException("evenement SSE illisible")
+                    }
                     val choices = d.optJSONArray("choices")
                     if (choices != null && choices.length() > 0) {
                         val ch = choices.optJSONObject(0)
@@ -930,7 +935,9 @@ class BridgeService : Service() {
             try {
                 if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS)
                     return "Erreur de lancement TTS"
-                if (!latch.await(20, TimeUnit.SECONDS)) {
+                // Environ 12 caracteres/s en lecture : un delai fixe de 20 s coupait les textes longs.
+                val waitS = (20L + text.length / 8L).coerceAtMost(180L)
+                if (!latch.await(waitS, TimeUnit.SECONDS)) {
                     engine.stop()
                     return "Délai TTS dépassé"
                 }
@@ -1233,12 +1240,23 @@ class BridgeService : Service() {
         if (!path.startsWith("/")) return "chemin absolu requis"
         val clean = b64.replace("\r", "").replace("\n", "").trim()
         if (!Regex("^[A-Za-z0-9+/]*={0,2}$").matches(clean)) return "base64 invalide"
+        val bytes = try { android.util.Base64.decode(clean, android.util.Base64.DEFAULT) } catch (_: IllegalArgumentException) { return "base64 invalide" }
         val esc = path.replace("'", "'\\''")
-        // F4 : suffixe $$ hors guillemets (PID reel), echec explicite non masque.
-        val cmd = "T='$esc.tmp.'\$\$; " +
-            "if printf '%s' '$clean' | base64 -d > \"\$T\" && chmod 644 \"\$T\" && mv -f \"\$T\" '$esc'; " +
-            "then ls -l '$esc'; else rm -f \"\$T\"; echo 'Ecriture atomique echouee'; exit 1; fi"
-        return rootExec(cmd, 15000)
+        // Le contenu passe par un fichier prive : un argument de commande est limite a 128 Kio par le noyau
+        // ("Argument list too long"), alors que le pont accepte des corps de 1 Mo.
+        val src = try { File.createTempFile("rootwrite", ".bin", cacheDir) } catch (e: Exception) { return "Erreur fichier temporaire : ${e.message}" }
+        try {
+            src.writeBytes(bytes)
+            // F4 : suffixe $$ hors guillemets (PID reel), echec explicite non masque.
+            val cmd = "T='$esc.tmp.'\$\$; " +
+                "if cat '${src.absolutePath}' > \"\$T\" && chmod 644 \"\$T\" && mv -f \"\$T\" '$esc'; " +
+                "then ls -l '$esc'; else rm -f \"\$T\"; echo 'Ecriture atomique echouee'; exit 1; fi"
+            return rootExec(cmd, 15000)
+        } catch (e: java.io.IOException) {
+            return "Erreur fichier temporaire : ${e.message}"
+        } finally {
+            src.delete()
+        }
     }
 
     // ---------- Diagnostic ressources pendant inférence / cycles longs ----------

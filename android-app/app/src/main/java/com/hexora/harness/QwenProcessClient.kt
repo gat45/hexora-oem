@@ -210,6 +210,18 @@ object QwenProcessClient {
             safe + 6000L)
     }
 
+    /** Arret sans attente ni nouvelle liaison : utilisable sur le thread principal (onDestroy). */
+    fun requestStop() {
+        val rm = lock.withLock { remote } ?: return
+        try {
+            val m = Message.obtain(null, QwenIpc.MSG_STOP, seq.getAndIncrement(), 0)
+            m.replyTo = replyMessenger
+            rm.send(m)
+        } catch (t: Throwable) {
+            Log.w(TAG, "arret :qwen non transmis: ${t.message}")
+        }
+    }
+
     fun cancelGeneration(ctx: Context): String =
         call(ctx, { id -> Message.obtain(null, QwenIpc.MSG_CANCEL, id, 0) }, 5000L)
 

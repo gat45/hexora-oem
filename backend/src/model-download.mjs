@@ -463,11 +463,13 @@ export function startModelDownload(modelId) {
     throw new HttpError(`Impossible de créer ${root}: ${e.message}`, 500, 'MKDIR');
   }
   const free = freeBytes(root);
-  const margin = 128 * 1024 * 1024;
-  if (free != null && free < model.totalBytes + margin) {
-    throw new HttpError(`Espace insuffisant sur ${root} : ${gb(model.totalBytes)} requis, ${gb(free)} libres`, 409, 'NO_SPACE');
-  }
   const dest = path.join(root, model.id);
+  // Reprise : seuls les octets manquants doivent encore tenir sur le disque.
+  const needed = Math.max(0, model.totalBytes - dirStats(dest).bytes);
+  const margin = 128 * 1024 * 1024;
+  if (free != null && free < needed + margin) {
+    throw new HttpError(`Espace insuffisant sur ${root} : ${gb(needed)} requis, ${gb(free)} libres`, 409, 'NO_SPACE');
+  }
   try { fs.mkdirSync(dest, { recursive: true }); } catch (e) {
     throw new HttpError(`Impossible de créer ${dest}: ${e.message}`, 500, 'MKDIR');
   }

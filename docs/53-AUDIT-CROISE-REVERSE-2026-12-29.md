@@ -5,7 +5,11 @@ Périmètre : `hexora-harness` (Android, backend, frontend), fork `Mobiinfer-Fix
 OPS_VERIFY, ARCHITECTURE_CROSSOVER, BLIND_SPOTS, HX49). Lecture ciblée sur les
 chemins critiques, pas relecture exhaustive des 100k lignes.
 
-## 1. Problèmes / bugs confirmés dans le code actuel
+> État au 2026-12-30, relu dans le code : les points `rawHttp`, pont F3 (`sendStatusAndClose`,
+> annulation à l'échéance, budget `rootExecGlobal`) et `providers.mjs` ci-dessous sont corrigés.
+> L'oracle 40 couches reste ouvert.
+
+## 1. Problèmes / bugs confirmés dans le code au 2026-12-29
 
 ### P1 - Cache d'imports DMA-BUF HX45 : identité incomplète et lifetime HX47
 `src/hx45.cpp:115-162`

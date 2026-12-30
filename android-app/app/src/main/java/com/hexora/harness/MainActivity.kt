@@ -80,7 +80,15 @@ class MainActivity : Activity() {
                 val current = try { android.net.Uri.parse(lastUrl) } catch (_: Exception) { null }
                 val same = current != null && target.scheme == current.scheme &&
                     target.host == current.host && target.port == current.port
-                return !same // navigation hors backend bloquée
+                if (!same && request.isForMainFrame && request.hasGesture() &&
+                    (target.scheme == "https" || target.scheme == "http")) {
+                    // Lien touché par l'utilisateur (source web, connexion Gmail) : navigateur externe.
+                    try {
+                        startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, target)
+                            .addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+                    } catch (_: Exception) {}
+                }
+                return !same // navigation hors backend bloquée dans la WebView
             }
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 requestFailed = false

@@ -32,7 +32,7 @@ jamais aux protections thermiques OEM et n'ecrit aucun sysfs.
 
 Utilisation :
   python tools/thermal_governor.py --self-test
-  python tools/thermal_governor.py --once --source adb --serial 3B15BK0067A00000
+  python tools/thermal_governor.py --once --source adb --serial <numero_de_serie>
   python tools/thermal_governor.py --source adb --jsonl thermal.jsonl \
       --stop-command "adb shell am force-stop com.hexora.harness"
 """

@@ -193,16 +193,22 @@ async function callFetch(fetchImpl, url, init) {
   }
 }
 
+/** Arguments d'un appel d'outil, ou null s'ils sont illisibles : ne jamais executer une action avec {} a la place. */
 function parseArgs(raw) {
   try {
-    const obj = JSON.parse(raw || '{}');
+    const obj = raw && typeof raw === 'object' ? raw : JSON.parse(raw || '{}');
     if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
       return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]));
     }
   } catch {
-    // arguments non JSON : ignore
+    // arguments non JSON
   }
-  return {};
+  return null;
+}
+
+function nativeCall(id, name, raw) {
+  const args = parseArgs(raw);
+  return args ? { id, toolId: name, args } : { id, toolId: name, args: {}, invalidArgs: true };
 }
 
 /**
@@ -346,7 +352,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     nativeCalls = [...callsByIndex.entries()]
       .sort((a, b) => a[0] - b[0])
       .filter(([, c]) => c.name)
-      .map(([idx, c]) => ({ id: c.id || `call_${idx}`, toolId: c.name, args: parseArgs(c.arguments) }));
+      .map(([idx, c]) => nativeCall(c.id || `call_${idx}`, c.name, c.arguments));
   } else {
     const res = await callFetch(fetchImpl, endpointOf(provider), {
       method: 'POST',
@@ -372,7 +378,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     if (Array.isArray(message.tool_calls)) {
       nativeCalls = message.tool_calls
         .filter((tc) => tc.function?.name)
-        .map((tc, i) => ({ id: tc.id || `call_${i}`, toolId: tc.function.name, args: parseArgs(tc.function.arguments) }));
+        .map((tc, i) => nativeCall(tc.id || `call_${i}`, tc.function.name, tc.function.arguments));
     }
   }
 
@@ -387,7 +393,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     }
   }
   if (truncated) toolCalls = [];
-  if (content && !provider.stream) onDelta(content);
+  if (content && (!provider.stream || strict)) onDelta(content);
 
   const durationMs = Date.now() - started;
   let tokensPerSecond = timingTps;

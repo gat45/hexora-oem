@@ -46,6 +46,20 @@ export class Adb {
     return t;
   }
 
+  /** Commande root via le pont. Le pont repond HTTP 200 meme si su n'a rien execute : le detecter ici. */
+  async bridgeExec(cmd, timeoutMs) {
+    const out = await this.bridgePost('/root/exec', { cmd: String(cmd) }, timeoutMs);
+    if (/^(Erreur su :|Commande interrompue)/.test(out)) throw new Error(out.slice(0, 300));
+    return out;
+  }
+
+  /** Ecriture root via le pont : succes seulement si le fichier est liste (ls -l), sinon exception. */
+  async bridgeWrite(remotePath, contentBase64, timeoutMs) {
+    const out = await this.bridgePost('/root/write', { path: String(remotePath), contentBase64 }, timeoutMs);
+    if (!/^-[rwxsStT-]{9}/.test(out.trim())) throw new Error(`ecriture refusee : ${out.slice(0, 300)}`);
+    return out;
+  }
+
   async bridgeHealth() {
     try {
       const headers = {};
@@ -65,10 +79,10 @@ export class Adb {
   async run(list, { timeout = 15000, binary = false } = {}) {
     if (this.bridge) {
       if (list[0] === 'shell') {
-        return await this.bridgePost('/root/exec', { cmd: list.slice(1).join(' ') }, timeout);
+        return await this.bridgeExec(list.slice(1).join(' '), timeout);
       }
       if (list[0] === 'exec-out' && list[1] === 'cat') {
-        return await this.bridgePost('/root/exec', { cmd: `cat ${list[2]}` }, timeout);
+        return await this.bridgeExec(`cat ${list[2]}`, timeout);
       }
       if (list[0] === 'exec-out' && list[1] === 'screencap') {
         const h = {};
@@ -80,7 +94,7 @@ export class Adb {
       }
       if (list[0] === 'push') {
         const content = fs.readFileSync(list[1]);
-        await this.bridgePost('/root/write', { path: list[2], contentBase64: content.toString('base64') }, timeout);
+        await this.bridgeWrite(list[2], content.toString('base64'), timeout);
         return '';
       }
       return '';
@@ -122,20 +136,26 @@ export class Adb {
   }
 
   shell(cmd) {
-    if (this.bridge) return this.bridgePost('/root/exec', { cmd: String(cmd) }, 15000);
+    if (this.bridge) return this.bridgeExec(cmd, 15000);
+    return this.run(['shell', cmd]);
+  }
+
+  /** Commande reellement non root (uid 2000 shell) : le pont local execute tout en uid 0 par defaut. */
+  userShell(cmd) {
+    if (this.bridge) return this.bridgeExec(`su 2000 -c ${shq(String(cmd))}`, 15000);
     return this.run(['shell', cmd]);
   }
 
   /** Execute une commande en root (uid 0) sur le telephone via su (Magisk). */
   rootShell(cmd, { timeout = 20000 } = {}) {
-    if (this.bridge) return this.bridgePost('/root/exec', { cmd: String(cmd) }, timeout + 5000);
+    if (this.bridge) return this.bridgeExec(cmd, timeout + 5000);
     return this.run(['shell', `su -c ${shq(String(cmd))}`], { timeout });
   }
 
   /** Ecrit un fichier distant (push adb ou /root/write via pont natif). */
   async writeRemoteFile(remotePath, content) {
     if (this.bridge) {
-      await this.bridgePost('/root/write', { path: String(remotePath), contentBase64: Buffer.from(String(content), 'utf8').toString('base64') }, 15000);
+      await this.bridgeWrite(remotePath, Buffer.from(String(content), 'utf8').toString('base64'), 15000);
       return 'ok';
     }
     const tmp = `/tmp/hexora_push_${Date.now()}.tmp`;
@@ -190,7 +210,8 @@ export class Adb {
 
   /** Arbre d'accessibilite simplifie : [{index,text,desc,id,clickable,bounds,center}] */
   async uiTree() {
-    await this.run(['shell', 'uiautomator dump /sdcard/hexora_ui.xml'], { timeout: 15000 }).catch(() => '');
+    // Supprime l'ancien arbre : si le dump echoue, ne jamais relire un ecran perime.
+    await this.run(['shell', 'rm -f /sdcard/hexora_ui.xml; uiautomator dump /sdcard/hexora_ui.xml'], { timeout: 15000 }).catch(() => '');
     const xml = await this.run(['exec-out', 'cat', '/sdcard/hexora_ui.xml'], { timeout: 15000 });
     const nodes = [];
     const re = /<node\b([^>]*)\/?>/g;
