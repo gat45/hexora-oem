@@ -17,7 +17,7 @@ def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
             times.append((i,n,us,rss))
         if 'HX45 shadow ' in line:
             m=re.search(r'HX45 shadow layer=(\d+) rank=7 row=(\d+) id=(\d+) slot=(\d+) '
-                        r'max_abs=([^ ]+) rel_l2=([^ ]+) weight_write_bytes=(\d+)',line)
+                        r'max_abs=([^ ]+) rel_l2=([^ ]+) weight_write_bytes=(\d+)(?=\s|$)',line)
             require(bool(m),'malformed shadow')
             layer,row=map(int,m.group(1,2))
             id_,slot=map(int,m.group(3,4))
@@ -27,7 +27,7 @@ def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
                 raise ValueError('shadow numeric')
             wb=int(m.group(7))
             require(layer==0 and wb==0 and math.isfinite(ma) and math.isfinite(rl) and
-                    0.0<=ma<1.0 and 0.0<=rl<=0.05,'shadow numeric bounds')
+                    0.0<=ma<=0.05 and 0.0<=rl<=0.05,'shadow numeric bounds')
             require(pending_shadow is not None,'orphan shadow numeric')
             e,r,exp_ids,exp_slots=pending_shadow
             require((e,r) not in shadow_num and r==row and id_==exp_ids and slot==exp_slots,
