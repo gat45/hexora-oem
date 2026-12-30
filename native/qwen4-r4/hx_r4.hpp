@@ -46,14 +46,14 @@ struct Sample {
         static_assert(sizeof(int)==4,"int32");
         std::memcpy(out,static_cast<const char*>(t->data)+r*t->nb[1],4*n);
     }
-    void emit(uint64_t epoch,int layer,const ggml_tensor *dst,int count) const {
+    void emit(uint64_t epoch,int layer,const ggml_tensor *dst,int count,int capacity) const {
         if (!rows || (count!=6 && count!=8) || !valid(dst,count) || dst->ne[1]!=rows) return;
         for(int r=0;r<rows;r++) {
             int s[8]={0,0,0,0,0,0,-1,-1};
             copy(dst,r,s,count);
             auto & x=ids[r];
-            LLAMA_LOG_INFO("HXNS %llu %d %d %d %d %d,%d,%d,%d,%d,%d,%d,%d %d,%d,%d,%d,%d,%d,%d,%d\n",
-                (unsigned long long)epoch,layer,r,rows,count,
+            LLAMA_LOG_INFO("HXNS %llu %d %d %d %d %d %d,%d,%d,%d,%d,%d,%d,%d %d,%d,%d,%d,%d,%d,%d,%d\n",
+                (unsigned long long)epoch,layer,r,rows,count,capacity,
                 x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7],
                 s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7]);
         }
