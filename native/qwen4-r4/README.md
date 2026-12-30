@@ -66,3 +66,41 @@ Le format accepté est le GGUF FP32 canonique de q4.export, cible output.weight,
 Contrôle git apply sur les deux sources publiques IPADS-SAI/Mobiinfer-Android du 29 décembre, avec main observé à c84713d8. Tests des ajouts C++ avec serveur simulé et UBSan. Tests synthétiques du lecteur R4, de la capture, de l’oracle et du calcul des écarts. Le fork local exact, le SDK Android, le CPH2747 et ses poids réels restent nécessaires pour valider la compilation, les délais de démarrage et les performances réelles.
 
 Supplément du 29 décembre. Compilation objet de probe_ns.cpp avec les en-têtes publics, test C++ UBSan check.cpp avec structures simulées et vrais descripteurs GGML, génération et git apply --check sur assemblage de sources publiques et extraits OEM actifs. Tests synthétiques des six combinaisons mode et largeur, 36 refus et 18 passages simulés du lanceur. Aucun résultat matériel revendiqué.
+
+## Oracle des poids HTP sans split
+
+Le supplément strict ci-dessous remplace la limitation précédente sur les poids. Il est réservé à un build de diagnostic mono-HTP. L’hôte et le DSP doivent être reconstruits ensemble depuis une copie isolée. L’identifiant d’interface est distinct. Ne pas installer ces binaires sur l’APK stable.
+
+Depuis native/qwen4-r4, utiliser un dossier OUT neuf et un FORK jetable. Pour une base publique propre, la révision IPADS-SAI/Mobiinfer-Android e41bd9d29c2ca7c80d7116e5eefb6cadcc7297d6 correspond aux fichiers d’entrée du patch de 460e63f. oem_diff.py vérifie le blob, décode le patch et exclut le fichier .orig. Pour un fork déjà équipé, sauter les étapes déjà appliquées. Vérifier les contextes dans cet ordre. Chaque script produit un nouveau fichier et ne modifie pas le fork.
+
+~~~sh
+set -eu
+apply_checked() {
+    git -C "$FORK" apply --check "$1"
+    git -C "$FORK" apply "$1"
+}
+python3 oem_diff.py "$OUT/oem.diff"
+apply_checked "$OUT/oem.diff"
+apply_checked "$PWD/r4.patch"
+python3 overlay.py "$FORK" "$OUT/r4.diff"
+apply_checked "$OUT/r4.diff"
+python3 test_q40_defaults.py "$FORK"
+python3 q40_defaults.py "$FORK" "$OUT/q40.diff"
+apply_checked "$OUT/q40.diff"
+python3 test_htp_weights.py "$FORK"
+python3 htp_overlay.py "$FORK" "$OUT/htp.diff"
+apply_checked "$OUT/htp.diff"
+~~~
+
+Utiliser des chemins absolus pour OUT et FORK. Après reconstruction de la bibliothèque hôte, du skel v81 et de la sonde, lancer le profil sur l’appareil avec les chemins locaux du même pack. La commande suivante suppose un environnement Python et NumPy capable d’exécuter la sonde Android.
+
+~~~sh
+for mode in shadow serial62 mix62
+do
+    python3 profile.py "$HEXORA" ./hx-r4-ns "$PACK" "$R4" "$TOKENS" "$RUN-$mode" "$SLOTS" "$mode" --htp-weights || exit 1
+done
+~~~
+
+Le mode strict active HEXORA_HTP_WEIGHTS=1 dans les seuls processus de sonde. Il refuse les callbacks concurrents et le streaming KV. Il vérifie les 8 valeurs FP32 finales au point de pondération, les identifiants ordonnés et la couverture de chaque lot synchronisé. Les valeurs sont comparées bit à bit entre largeurs et bras. Un écart peut provenir d’un arrondi et doit être examiné avant toute conclusion. Les logs contiennent les valeurs brutes. Garder ces fichiers locaux. Aucun remplacement par une référence CPU. Un calcul délégué au CPU, une adresse DSP étendue inaccessible ou une file sans espace libre empêchent la validation. Le mode historique sans option conserve son comportement avec htp_weights_verified=false.
+
+Le supplément q40_defaults.py est indépendant de l’oracle. Il corrige la priorité du seuil à 64 slots physiques pour Q4_0 et conserve les surcharges explicites. Le journal HXQ40 distingue seuil automatique et effectif, profondeur de départ et plafond adaptatif. Les valeurs de temps du profil incluent la collecte et les écritures. Mesurer le débit de production séparément avec la même politique.

@@ -5,23 +5,32 @@ from overlay import once
 PREFIX='ggml/src/ggml-hexagon/'
 
 def graph(s):
-    s=once(s,'#include "ggml-hexagon-internal.h"','#include "ggml-hexagon-internal.h"\n#include "htp/hxns-htp.h"')
+    inc='#include "ggml-hexagon-internal.h"' if '#include "ggml-hexagon-internal.h"' in s else '#include "htp/htp-ops.h"'
+    s=once(s,inc,inc+'\n#include "htp/hxns-htp.h"')
     return once(s,'    o.opcode = node.opcode;','''    o.opcode = node.opcode;
     hxns_tag(o, hxns_enabled() && node.node ? node.node->name : nullptr);''')
 
 def session(s):
-    s=once(s,'#include "ggml-hexagon-internal.h"','#include "ggml-hexagon-internal.h"\n#include "htp/hxns-htp.h"')
+    if '#include "htp/hxns-htp.h"' not in s:
+        s=once(s,'#include "ggml-hexagon-internal.h"','#include "ggml-hexagon-internal.h"\n#include "htp/hxns-htp.h"')
+    compiled='memcpy(m_ptr, ops_src,  o_size);' if 'ops_src,  o_size' in s else 'memcpy(m_ptr, cb.h_ops.data() + start_op,  o_size);'
     for anchor,ptr in [('memcpy(o_ptr, (const void *) (op_batch->h_ops.data() + start_op), o_size);','o_ptr'),
-                       ('memcpy(m_ptr, ops_src,  o_size);','m_ptr')]:
+                       (compiled,'m_ptr')]:
         s=once(s,anchor,anchor+'''
     hxns_send(dbuf.ptr,dbuf.size,shm_blk_size,(const htp_op_desc *)'''+ptr+''',req.n_ops,dbuf.size);''')
-    return once(s,'    auto & ops = op_cache[slot];','''    if (hxns_enabled() && dbuf.size <= shm_blk_size && dbuf.size >= m_size) {
+    pop='uint8_t * p_ptr = m_ptr + (b_size + t_size + o_size);'
+    return once(s,pop,pop+'''
+    if (hxns_enabled() && dbuf.size <= shm_blk_size && dbuf.size >= m_size) {
         hxns_receive(m_ptr,m_size,dbuf.size,(const htp_op_desc *)(m_ptr+b_size+t_size),
                      rsp.n_ops,rsp.seq,rsp.status,rsp.miss_node_idx);
     }
-    auto & ops = op_cache[slot];''')
+''')
 
 def dsp(s):
+    if 'htp_opbatch_mem_size_ok(' not in s:
+        check='    if (dbuf->size < b_size + t_size + o_size + p_size + tr_size) {'
+        s=once(s,check,"""    const uint64_t req_size = (uint64_t)b_size + t_size + o_size + p_size + tr_size;
+    if (dbuf->size < req_size) {""")
     s=once(s,'#include "htp-ops.h"','#include "htp-ops.h"\n#include "hxns-htp.h"')
     s=once(s,'uint32_t * diagnostics,\n                       const struct htp_vtcm_pin_bank * pin_in,',
            'uint32_t * diagnostics, struct hxns_record *hx_rec,\n                       const struct htp_vtcm_pin_bank * pin_in,')
@@ -52,17 +61,19 @@ def dsp(s):
     err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);''')
 
 def abi(s):
-    return once(s,'#define HTP_IFACE_ABI_VERSION 9\n','#define HTP_IFACE_ABI_VERSION 0x48580009u // HXNS diagnostic pair only\n')
+    m=re.search(r'^#define HTP_IFACE_ABI_VERSION ([789])$',s,re.M)
+    if not m:raise ValueError('unsupported HTP interface')
+    return once(s,m[0],f'#define HTP_IFACE_ABI_VERSION 0x4858000{m[1]}u // HXNS diagnostic pair only')
 
 def build(root):
     folder=root/PREFIX
-    binary=(folder/'htp/binary-ops.h').read_text()
+    binary=(folder/'htp/binary-ops.h').read_text(encoding='utf-8')
     for name,value in [('WEIGHTED_SUM',3),('WEIGHTED_SUM_SHEXP',5)]:
         if not re.search(r'#define\s+HTP_BINARY_VARIANT_'+name+r'\s+'+str(value)+r'\b',binary):
             raise ValueError('unsupported fusion ABI')
     # Do not rely on optional callback naming (diagnostics can be built out).
     path='src/llama-graph.cpp'
-    old=(root/path).read_text()
+    old=(root/path).read_text(encoding='utf-8')
     new=old
     for tensor in ('wsum','cur','experts'):
         mark=f'cb({tensor}, "ffn_moe_weighted", il);'
@@ -73,7 +84,7 @@ def build(root):
         }}""")
     out=list(difflib.unified_diff(old.splitlines(True),new.splitlines(True),'a/'+path,'b/'+path))
     path='src/llama-context.cpp'
-    old=(root/path).read_text()
+    old=(root/path).read_text(encoding='utf-8')
     anchor='    bool streaming = false;\n    if (kv_streaming_now && mctx) {'
     new=once(old,anchor,r"""    // No diagnostic callback may coexist with the DSP weight oracle.
     const char *hx_weights=getenv("HEXORA_HTP_WEIGHTS");
@@ -86,16 +97,20 @@ def build(root):
     }
 """+anchor)
     out.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),'a/'+path,'b/'+path))
-    for path,fn in [('htp/htp-ops.h',abi),('htp/hxns-htp.h',None),('ggml-hexagon-graph.cpp',graph),
-                    ('ggml-hexagon-session.cpp',session),('htp/main.c',dsp)]:
+    files=[('htp/htp-ops.h',abi),('htp/hxns-htp.h',None),('htp/main.c',dsp)]
+    if (folder/'ggml-hexagon-graph.cpp').exists():
+        files.extend([('ggml-hexagon-graph.cpp',graph),('ggml-hexagon-session.cpp',session)])
+    else:
+        files.append(('ggml-hexagon.cpp',lambda s:session(graph(s))))
+    for path,fn in files:
         p=folder/path
         if not fn and p.exists():raise ValueError('already present')
-        old=p.read_text() if fn else ''
-        new=fn(old) if fn else Path(__file__).with_name('hxns-htp.h').read_text()
+        old=p.read_text(encoding='utf-8') if fn else ''
+        new=fn(old) if fn else Path(__file__).with_name('hxns-htp.h').read_text(encoding='utf-8')
         out.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),
                    'a/'+PREFIX+path if fn else '/dev/null','b/'+PREFIX+path))
     return ''.join(out)
 
 if __name__=='__main__':
     patch=build(Path(sys.argv[1]))
-    with open(sys.argv[2],'x',newline='') as f:f.write(patch)
+    with open(sys.argv[2],'x',encoding='utf-8',newline='') as f:f.write(patch)

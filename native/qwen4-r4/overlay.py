@@ -48,10 +48,10 @@ def build(root):
         path='src/'+name
         p=root/path
         if fn is None and p.exists(): raise ValueError('header exists')
-        old=p.read_text() if fn else ''
-        new=fn(old) if fn else (here/name).read_text()
+        old=p.read_text(encoding='utf-8') if fn else ''
+        new=fn(old) if fn else (here/name).read_text(encoding='utf-8')
         out.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),'a/'+path if fn else '/dev/null','b/'+path))
     return ''.join(out)
 if __name__=='__main__':
     patch=build(Path(sys.argv[1]))
-    with open(sys.argv[2],'x') as f:f.write(patch)
+    with open(sys.argv[2],'x',encoding='utf-8',newline='') as f:f.write(patch)
