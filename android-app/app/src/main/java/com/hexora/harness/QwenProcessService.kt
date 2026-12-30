@@ -44,12 +44,11 @@ class QwenProcessService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.i(tag, "service :qwen cree pid=${Process.myPid()}")
-        try {
-            QwenEngineHost.ensureStarted(applicationContext)
-        } catch (t: Throwable) {
-            Log.e(tag, "demarrage moteur: ${t.message}", t)
-        }
+        // A status probe or Android reconnect must not launch a new model.
     }
+
+    private val retiring = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val retireHandler = Handler(android.os.Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
@@ -67,25 +66,20 @@ class QwenProcessService : Service() {
         try {
             when (msg.what) {
                 QwenIpc.MSG_ENSURE_STARTED -> {
-                    if (QwenEngineHost.isPoisoned()) {
-                        // Marqueur de test HX40 : desactive le redemarrage automatique pour
-                        // ne pas masquer une corruption native (fichier cree/supprime par hote).
-                        val noRestart = java.io.File(filesDir, "qwen_no_restart").isFile
-                        if (noRestart) {
-                            Log.w(tag, "moteur empoisonne -> redemarrage :qwen DESACTIVE (marqueur)")
-                            reply = "empoisonne: redemarrage :qwen desactive (marqueur qwen_no_restart present)"
-                        } else {
-                            // Processus isole : le tuer permet au superviseur de repartir sur un
-                            // moteur natif neuf sans toucher au backend ni a l'UI.
-                            Log.w(tag, "moteur empoisonne -> redemarrage du processus :qwen")
-                            reply = "restart"
-                            handler.postDelayed({
-                                Process.killProcess(Process.myPid())
-                            }, 250)
+                    reply = when {
+                        retiring.get() -> "restart"
+                        QwenEngineHost.ensureStarted(applicationContext) -> "ok"
+                        java.io.File(filesDir, "qwen_no_restart").isFile ->
+                            "empoisonne: redemarrage :qwen desactive (marqueur qwen_no_restart present)"
+                        android.app.Application.getProcessName() != packageName + ":qwen" ->
+                            "erreur: redemarrage refuse hors :qwen"
+                        else -> {
+                            if (retiring.compareAndSet(false, true)) {
+                                Log.i(tag, "recyclage :qwen pid=${Process.myPid()}")
+                                retireHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 250)
+                            }
+                            "restart"
                         }
-                    } else {
-                        QwenEngineHost.ensureStarted(applicationContext)
-                        reply = "ok"
                     }
                 }
                 QwenIpc.MSG_STATUS -> reply = QwenEngineHost.status()

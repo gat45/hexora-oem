@@ -41,6 +41,8 @@ object QwenEngineHost {
     @Volatile private var detail: String = ""
     @Volatile private var stats: String = ""
     @Volatile private var identity: String = ""
+    // Guarded by lock. A stopped or failed native session must not reuse HTP plans.
+    private val workerLease = QwenWorkerLease()
     @Volatile private var started = false
     @Volatile private var stopRequested = false
     @Volatile private var lastCleanupReport: String = ""
@@ -72,7 +74,9 @@ object QwenEngineHost {
     @Volatile private var localApiKey: String = ""
 
     /** Cle API locale Qwen (par processus, partagee avec le backend via fichier prive). */
-    fun currentLocalApiKey(): String = localApiKey
+    fun currentLocalApiKey(): String = synchronized(lock) {
+        if (QwenWorkerLease.ready(started, stopRequested, poisoned, engineGeneration, generation, state)) localApiKey else ""
+    }
 
     /** Vrai si le moteur natif de ce processus est empoisonne (HX40) et doit etre recree. */
     fun isPoisoned(): Boolean = poisoned
@@ -247,6 +251,7 @@ object QwenEngineHost {
             if (live == null) state else "défaillant: API locale non prête ($live)"
         } else state
         append(head)
+        append("\nworker_pid=").append(android.os.Process.myPid())
         if (detail.isNotBlank()) append('\n').append(detail)
         if (identity.isNotBlank()) append('\n').append(identity)
         if (stats.isNotBlank()) append('\n').append(stats)
@@ -314,17 +319,15 @@ object QwenEngineHost {
         }
     }
 
-    /** Démarre le moteur une seule fois (idempotent), sérialisé avec stop(). */
-    fun ensureStarted(context: Context) {
+    /** False requests a fresh process. Only an explicit start can claim this PID. */
+    fun ensureStarted(context: Context): Boolean {
         val app = context.applicationContext
         synchronized(lock) {
-            if (poisoned) {
-                state = "empoisonne: redemarrage dans ce processus interdit"
-                detail = poisonReason
-                Log.w(TAG, "POISONED: demarrage refuse ($poisonReason) - relancer l'application")
-                return
+            when (workerLease.claim(started, poisoned)) {
+                QwenWorkerLease.Decision.RECYCLE -> return false
+                QwenWorkerLease.Decision.RUNNING -> return true
+                else -> Unit
             }
-            if (started) return
             started = true
             stopRequested = false
             generation += 1
@@ -357,6 +360,7 @@ object QwenEngineHost {
                     Log.e(TAG, "chargement moteur: ${t.message}", t)
                 }
             }
+            return true
         }
     }
 
@@ -609,6 +613,7 @@ object QwenEngineHost {
     fun telemetry(): String {
         val e = synchronized(lock) { engine }
         val o = JSONObject()
+        o.put("worker_pid", android.os.Process.myPid())
         o.put("engine_loaded", e != null)
         o.put("vision_loaded", synchronized(lock) { visionLoadedGeneration == engineGeneration && engineGeneration >= 0 })
         o.put("generation", generation)
@@ -915,9 +920,12 @@ object QwenEngineHost {
                         state = "échec génération de contrôle: $warmErr"
                         Log.e(TAG, state)
                     } else {
-                        success = true
-                        hasSuccessfulLoad = true
-                        state = "prêt (port $port, génération de contrôle OK)"
+                        synchronized(lock) {
+                            if (cancelled(gen) || poisoned || engine !== eng) return
+                            success = true
+                            hasSuccessfulLoad = true
+                            state = "prêt (port $port, génération de contrôle OK)"
+                        }
                         Log.i(TAG, "Qwen4 prêt sur http://127.0.0.1:$port/v1")
                     }
                 }

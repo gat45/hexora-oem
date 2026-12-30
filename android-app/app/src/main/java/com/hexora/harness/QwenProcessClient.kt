@@ -10,7 +10,6 @@ import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
 import android.util.Log
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -26,13 +25,14 @@ import kotlin.concurrent.withLock
 object QwenProcessClient {
     private const val TAG = "HexoraQwenClient"
     private val lock = ReentrantLock()
+    private val lifecycleLock = ReentrantLock(true)
     private val remoteReady = lock.newCondition()
     private var appContext: Context? = null
     private var remote: Messenger? = null
     private var bound = false
     private var connection: ServiceConnection? = null
     private val seq = AtomicInteger(1)
-    private class Pending(val latch: CountDownLatch = CountDownLatch(1)) {
+    private class Pending(val owner: Messenger, val latch: CountDownLatch = CountDownLatch(1)) {
         @Volatile var reply: String? = null
     }
     private val pending = ConcurrentHashMap<Int, Pending>()
@@ -49,9 +49,12 @@ object QwenProcessClient {
         true
     })
 
-    private fun failPending(reason: String) {
-        for ((id, p) in pending.entries.toList()) {
-            if (pending.remove(id, p)) {
+    private fun disconnectLocked(reason: String) {
+        val old = remote
+        remote = null
+        remoteReady.signalAll()
+        for ((id, p) in pending) {
+            if (p.owner === old && pending.remove(id, p)) {
                 p.reply = "erreur: $reason"
                 p.latch.countDown()
             }
@@ -69,6 +72,7 @@ object QwenProcessClient {
                     val self = this
                     lock.withLock {
                         if (connection !== self) return
+                        disconnectLocked("liaison remplacee")
                         remote = if (service != null) Messenger(service) else null
                         remoteReady.signalAll()
                     }
@@ -79,9 +83,8 @@ object QwenProcessClient {
                         if (connection !== self) return
                         // La liaison Android reste active : on garde bound=true et on ignore
                         // tout rappel tardif d'une ancienne connexion (F2).
-                        remote = null
+                        disconnectLocked("service :qwen deconnecte")
                     }
-                    failPending("service :qwen deconnecte")
                 }
                 override fun onBindingDied(name: ComponentName?) {
                     val self = this
@@ -89,13 +92,12 @@ object QwenProcessClient {
                     val c: ServiceConnection?
                     lock.withLock {
                         if (connection !== self) return
-                        remote = null
+                        disconnectLocked("binding :qwen mort")
                         bound = false
                         c = connection
                         connection = null
                     }
                     if (appCtx != null && c != null) runCatching { appCtx.unbindService(c) }
-                    failPending("binding :qwen mort")
                 }
                 override fun onNullBinding(name: ComponentName?) {
                     val self = this
@@ -103,13 +105,12 @@ object QwenProcessClient {
                     val c: ServiceConnection?
                     lock.withLock {
                         if (connection !== self) return
-                        remote = null
+                        disconnectLocked("binding :qwen nul")
                         bound = false
                         c = connection
                         connection = null
                     }
                     if (appCtx != null && c != null) runCatching { appCtx.unbindService(c) }
-                    failPending("binding :qwen nul")
                 }
             }
             connection = conn
@@ -128,23 +129,22 @@ object QwenProcessClient {
         }
     }
 
-    private fun resetBinding() {
-        val app = appContext
-        lock.withLock {
-            val c = connection
+    private fun resetBinding(owner: Messenger) {
+        val old = lock.withLock {
+            if (remote !== owner) return
+            val c = connection ?: return
             connection = null
-            remote = null
             bound = false
-            if (app != null && c != null) {
-                try { app.unbindService(c) } catch (_: Throwable) {}
-            }
+            disconnectLocked("liaison terminee")
+            c
         }
+        runCatching { appContext?.unbindService(old) }
     }
 
     private fun waitRemote(timeoutMs: Long): Messenger? {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         lock.withLock {
-            while (remote == null) {
+            while (bound && remote == null) {
                 val remain = deadline - System.nanoTime()
                 if (remain <= 0) return null
                 try {
@@ -158,44 +158,65 @@ object QwenProcessClient {
         }
     }
 
-    private fun call(ctx: Context, build: (Int) -> Message, timeoutMs: Long): String {
+    private fun call(ctx: Context, build: (Int) -> Message, timeoutMs: Long,
+                     sent: (Messenger) -> Unit = {}): String {
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
         ensureBound(ctx)
-        val id = seq.getAndIncrement()
-        val p = Pending()
-        pending[id] = p
         val rm = waitRemote(minOf(timeoutMs, 4000L))
-        if (rm == null) {
-            pending.remove(id)
-            return "erreur: service :qwen indisponible"
+            ?: return "erreur: service :qwen indisponible"
+        val id = seq.getAndIncrement()
+        val p = Pending(rm)
+        lock.withLock {
+            if (remote !== rm) return "erreur: liaison :qwen remplacee"
+            pending[id] = p
         }
         return try {
             val m = build(id)
             m.replyTo = replyMessenger
+            sent(rm)
             rm.send(m)
-            if (p.latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                p.reply ?: ""
-            } else {
-                pending.remove(id)
-                "erreur: delai IPC :qwen depasse"
-            }
-        } catch (t: Throwable) {
-            pending.remove(id)
-            lock.withLock { remote = null }
-            "erreur IPC :qwen: ${t.javaClass.simpleName}: ${t.message}"
+            val remaining = deadline - android.os.SystemClock.elapsedRealtime()
+            if (p.latch.await(remaining.coerceAtLeast(0L), TimeUnit.MILLISECONDS))
+                p.reply ?: "erreur: reponse IPC vide"
+            else "erreur: delai IPC :qwen depasse"
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            "erreur: IPC interrompu"
+        } catch (e: android.os.RemoteException) {
+            if (!rm.binder.isBinderAlive) resetBinding(rm)
+            "erreur IPC :qwen: ${e.javaClass.simpleName}"
+        } finally {
+            pending.remove(id, p)
         }
     }
 
-    fun ensureStarted(ctx: Context, timeoutMs: Long = 4000L): String {
+    fun ensureStarted(ctx: Context, timeoutMs: Long = 4000L): String = lifecycleLock.withLock {
+        val end = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        fun remaining() = (end - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         val app = ctx.applicationContext
-        var r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }, timeoutMs)
-        if (r == "restart") {
-            // Le processus :qwen se tue pour repartir sur un moteur natif neuf.
-            Log.w(TAG, "redemarrage du processus :qwen demande")
-            resetBinding()
-            try { Thread.sleep(900) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-            r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }, timeoutMs)
+        val start = { id: Int -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }
+        var owner: Messenger? = null
+        val first = call(app, start, remaining()) { owner = it }
+        if (first != "restart") return@withLock first
+        val old = owner ?: return@withLock "erreur: liaison absente"
+        val binder = old.binder
+        val died = CountDownLatch(1)
+        val recipient = IBinder.DeathRecipient { died.countDown() }
+        try {
+            try { binder.linkToDeath(recipient, 0) }
+            catch (_: android.os.RemoteException) { died.countDown() }
+            if (!died.await(remaining(), TimeUnit.MILLISECONDS) || binder.isBinderAlive)
+                return@withLock "erreur: ancien processus :qwen encore actif"
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return@withLock "erreur: redemarrage interrompu"
+        } finally {
+            runCatching { binder.unlinkToDeath(recipient, 0) }
         }
-        return r
+        resetBinding(old)
+        if (remaining() == 0L) return@withLock "erreur: delai redemarrage :qwen"
+        val next = call(app, start, remaining())
+        if (next == "restart") "erreur: seconde demande de recyclage :qwen" else next
     }
 
     fun status(ctx: Context, timeoutMs: Long = 8000L): String =
@@ -204,9 +225,9 @@ object QwenProcessClient {
     fun ensureVision(ctx: Context, timeoutMs: Long = 45000L): String =
         call(ctx, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_VISION, id, 0) }, timeoutMs)
 
-    fun stop(ctx: Context, waitMs: Long = 0L): String {
+    fun stop(ctx: Context, waitMs: Long = 0L): String = lifecycleLock.withLock {
         val safe = waitMs.coerceIn(0L, 30000L)
-        return call(ctx, { id -> Message.obtain(null, QwenIpc.MSG_STOP, id, safe.toInt()) },
+        call(ctx, { id -> Message.obtain(null, QwenIpc.MSG_STOP, id, safe.toInt()) },
             safe + 6000L)
     }
 
@@ -241,12 +262,7 @@ object QwenProcessClient {
 
     fun currentLocalApiKey(ctx: Context): String {
         val r = call(ctx, { id -> Message.obtain(null, QwenIpc.MSG_GET_KEY, id, 0) }, 1500L)
-        if (r.isNotEmpty() && !r.startsWith("erreur")) return r
-        // Repli : fichier ecrit atomiquement par :qwen dans files/backend/qwen_api.key.
-        return try {
-            val f = File(File(ctx.filesDir, "backend"), "qwen_api.key")
-            if (f.isFile) f.readText().trim() else ""
-        } catch (_: Throwable) { "" }
+        return r.takeUnless { it.startsWith("erreur") }.orEmpty()
     }
 
     fun isProcessAlive(ctx: Context): Boolean =

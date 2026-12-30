@@ -421,7 +421,17 @@ class BridgeService : Service() {
                 return
             }
             try {
-                val text = qwenComplete(args, deadlineMs)
+                val text = try {
+                    qwenComplete(args, deadlineMs)
+                } catch (e: BridgeIO.ProtocolError) {
+                    throw e
+                } catch (e: SocketTimeoutException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "qwen/complete before response: ${e.javaClass.simpleName}")
+                    sendStatusAndClose(socket, "502 Bad Gateway", "generation indisponible")
+                    return
+                }
                 if (SystemClock.elapsedRealtime() > deadlineMs) throw SocketTimeoutException("delai absolu depasse")
                 writeTextResponse(socket, "200 OK", "text/plain; charset=utf-8", text)
             } finally {
@@ -460,12 +470,20 @@ class BridgeService : Service() {
                 method == "GET" && path == "/qwen/status" -> text = QwenProcessClient.status(applicationContext)
                 method == "POST" && path == "/qwen/vision/ensure" -> text = QwenProcessClient.ensureVision(applicationContext)
                 method == "POST" && path == "/qwen/start" -> {
-                    QwenProcessClient.ensureStarted(applicationContext)
-                    text = "démarrage demandé\n" + QwenProcessClient.status(applicationContext)
+                    val ack = QwenProcessClient.ensureStarted(applicationContext)
+                    text = if (ack == "ok") "démarrage demandé\n" + QwenProcessClient.status(applicationContext) else ack
                 }
                 method == "POST" && path == "/qwen/stop" -> {
                     val waitMs = args.optLong("wait_ms", 0L).coerceIn(0L, 30000L)
-                    text = QwenProcessClient.stop(applicationContext, waitMs)
+                    if (!generationLock.tryLock()) {
+                        sendStatusAndClose(socket, "409 Conflict", "generation en cours")
+                        return
+                    }
+                    try {
+                        text = QwenProcessClient.stop(applicationContext, waitMs)
+                    } finally {
+                        generationLock.unlock()
+                    }
                 }
                 method == "POST" && path == "/qwen/cancel" -> {
                     QwenProcessClient.cancelGeneration(applicationContext)
@@ -689,6 +707,12 @@ class BridgeService : Service() {
         // Rapport 43 : refuser temperature 0 (mode deterministe non supporte par ce pont).
         if (rawTemp.isNaN() || rawTemp <= 0.0 || rawTemp > 2.0) throw BridgeIO.ProtocolError(400)
         val temperature = rawTemp.toFloat()
+        val samplingSeed = if (args.has("seed")) {
+            val value = args.opt("seed")
+            if (value !is Int || value < 0) throw BridgeIO.ProtocolError(400)
+            value
+        } else null
+        val cachePrompt = if (args.has("cache_prompt")) requireBool(args, "cache_prompt") else null
         val nowRem = { (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L) }
         var conn: java.net.HttpURLConnection? = null
         try {
@@ -701,6 +725,8 @@ class BridgeService : Service() {
                 .put("max_tokens", maxTokens)
                 .put("temperature", temperature)
                 .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+            if (samplingSeed != null) body.put("seed", samplingSeed)
+            if (cachePrompt != null) body.put("cache_prompt", cachePrompt)
             val c = java.net.URL("http://127.0.0.1:8080/v1/chat/completions").openConnection() as java.net.HttpURLConnection
             conn = c
             c.requestMethod = "POST"
@@ -709,7 +735,9 @@ class BridgeService : Service() {
             c.readTimeout = nowRem().coerceAtMost(180000L).toInt()
             c.setRequestProperty("Content-Type", "application/json")
             val qwenKey = QwenProcessClient.currentLocalApiKey(applicationContext)
-            if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
+            if (qwenKey.isEmpty()) return JSONObject().put("ok", false)
+                .put("error", "processus :qwen non prêt ou liaison indisponible").toString()
+            c.setRequestProperty("Authorization", "Bearer $qwenKey")
             val t0 = System.nanoTime()
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
@@ -724,6 +752,7 @@ class BridgeService : Service() {
             var sawDone = false
             val sb = StringBuilder()
             var usage: JSONObject? = null
+            var timings: JSONObject? = null
             var finish: String? = null
             c.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
                 while (true) {
@@ -756,6 +785,7 @@ class BridgeService : Service() {
                             }
                         }
                     }
+                    d.optJSONObject("timings")?.let { timings = it }
                     val u = d.optJSONObject("usage")
                     if (u != null) usage = u
                 }
@@ -785,6 +815,10 @@ class BridgeService : Service() {
                 .put("prefill_tps", prefillTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps", decodeTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps_methode", "intervalles_visibles")
+                .put("cache_prompt_requested", cachePrompt ?: JSONObject.NULL)
+                .put("cached_prompt_tokens", usage?.optJSONObject("prompt_tokens_details")
+                    ?.optInt("cached_tokens", -1)?.takeIf { it >= 0 } ?: JSONObject.NULL)
+                .put("server_timings", timings ?: JSONObject.NULL)
             runCatching { o.put("natif", JSONObject(QwenProcessClient.telemetry(applicationContext))) }
             return o.toString()
         } catch (e: Exception) {
