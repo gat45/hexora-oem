@@ -135,3 +135,13 @@ python3 overlap.py "$NEW_OUT/2/base.log"
 ~~~
 
 Le journal doit contenir les lignes HX47 kick et joined d’un seul processus complet. Si moe_log est redirigé vers Android, fournir le journal correspondant filtré par PID. Les médianes sont par époque. wait couvre uniquement la jonction du lot. job_map et job_window mesurent les intersections de la durée du travail GPU côté hôte (lectures comprises) avec le mappage puis la fenêtre kick → join. submit_window commence avant acquire et finit après lecture bloquante. Ces intervalles ne prouvent pas la simultanéité matérielle. Un mappage externe au kick n’est pas chronométré par job_map. Contrôler séparément les logits entre les deux exécutions, les routes et les poids sur 40 couches avant toute activation par défaut.
+
+## Issue 9 · comparaison dédiée au pipeline
+
+Exécuter `python3 compare_mobi.py DIR --pipeline` sur des mesures déjà acquises. Cet analyseur lit les résultats sans lancer le téléphone. Garder la campagne historique à cinq modes sans cette option.
+
+Dans runs.json, répéter un ou plusieurs cycles complets mobiinfer, mix62_off, mix62_on, mix62_on, mix62_off, mobiinfer. Un processus neuf par passe. Conserver un moteur MobiInfer indépendant et un seul build OEM. Garder les paramètres communs dans policy_sha256. Pour les deux variantes OEM ajouter les champs pipeline (entier 0 ou 1), slots (capacité HTP effective) et skel_sha256 (empreinte du skeleton v81 chargé, identique pour les deux variantes). Les deux variantes utilisent HEXORA_HX45=mix62. Seul HEXORA_HX47_PIPELINE change. Le chronomètre natif sans instrumentation et l’oracle sont deux acquisitions distinctes. Les éventuels essais R4 se font séparément.
+
+En plus des quatre tableaux .npy du protocole de comparaison, placer dans chaque dossier OEM numéroté les journaux de référence sans LoRA base1.log et base2.log issus des deux largeurs avec --htp-weights. Inclure les lignes natives HX47 kick/joined du même processus ainsi que HXNS, HXNS_GPU, HXNS_HTP_W et HX4. Prévoir au moins deux époques par largeur pour observer la fenêtre chaude. Le script contrôle les 40 couches et confronte les IDs et poids des journaux aux tableaux. Les logits proviennent du rejeu indépendant, car profile.py efface les .z après validation. Les fichiers de MobiInfer doivent provenir du véritable moteur de référence. Aucun débit instrumenté ne remplace decode_us.
+
+Les champs delta_pct et delta_tok_s utilisent la médiane MobiInfer. Les champs vs_off_pct et vs_off_tok_s comparent ON à OFF. Une trace de lancement anticipé prouve le chemin logiciel exécuté. La simultanéité matérielle nécessite une trace matérielle.
