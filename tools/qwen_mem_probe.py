@@ -6,6 +6,7 @@ regulier : MemAvailable, dumpsys meminfo (ION/GPU/CMA/PSS), swaps, CPU freqs,
 thermique. Lecture seule, aucun reglage systeme modifie.
 """
 import json
+import os
 import re
 import subprocess
 import threading
@@ -13,7 +14,8 @@ import time
 import urllib.request
 
 ADB = r"C:\Program Files\platform-tools\adb.exe"
-SERIAL = "3B15BK0067A00000"
+SERIAL = os.environ.get("ANDROID_SERIAL", "")  # vide : l'unique appareil branche
+DEVICE = ["-s", SERIAL] if SERIAL else []
 TOK = open(r"E:\temp\opencode\token.txt").read().strip()
 H = {"X-Hexora-Token": TOK, "Content-Type": "application/json"}
 BASE = "http://127.0.0.1:8790"
@@ -21,9 +23,9 @@ BASE = "http://127.0.0.1:8790"
 
 def adb_shell(cmd, timeout=15, root=False):
     if root:
-        args = [ADB, "-s", SERIAL, "shell", "su -mm -c '" + str(cmd).replace("'", "'\\''") + "'"]
+        args = [ADB, *DEVICE, "shell", "su -mm -c '" + str(cmd).replace("'", "'\\''") + "'"]
     else:
-        args = [ADB, "-s", SERIAL, "shell", cmd]
+        args = [ADB, *DEVICE, "shell", cmd]
     try:
         p = subprocess.run(args, capture_output=True, timeout=timeout)
         return p.stdout.decode("utf-8", "replace")

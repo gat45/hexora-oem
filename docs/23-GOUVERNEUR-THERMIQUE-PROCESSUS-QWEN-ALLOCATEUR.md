@@ -42,7 +42,7 @@ Vérifications réelles :
 python tools/thermal_governor.py --self-test
 SELF-TEST OK (thermal governor)
 
-python tools/thermal_governor.py --once --source adb --serial 3B15BK0067A00000 --useful-tps 15.87
+python tools/thermal_governor.py --once --source adb --serial <numero_de_serie> --useful-tps 15.87
 {"level": 0, "name": "NONE", "android_status": 0, "gpu_temp_c": 31.0,
  "gpu_temp_available": true, "max_zone_temp_c": 50.0, "temp_level": 0,
  "mem_available_mb": 1015.1, "cpu_freq_mhz_max": 1996.8, "useful_tps": 15.87, ...}

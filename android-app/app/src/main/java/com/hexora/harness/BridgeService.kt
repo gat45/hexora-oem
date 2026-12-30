@@ -155,7 +155,8 @@ class BridgeService : Service() {
         running = false
         closing.set(true)
         try { lifecycleIO.shutdownNow() } catch (_: Throwable) {}
-        try { QwenProcessClient.stop(applicationContext, 0) } catch (_: Throwable) {}
+        // Ne pas attendre ici : onDestroy est sur le thread principal (risque d'ANR).
+        QwenProcessClient.requestStop()
         try { backendProcess?.destroy() } catch (_: Exception) {}
         backendProcess = null
         runCatching {
@@ -731,7 +732,11 @@ class BridgeService : Service() {
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
                     if (payload == "[DONE]") { sawDone = true; break }
-                    val d = try { JSONObject(payload) } catch (_: Exception) { continue }
+                    if (payload.isEmpty()) continue
+                    // Un evenement illisible signifie du texte perdu : echec explicite, pas une reponse incomplete.
+                    val d = try { JSONObject(payload) } catch (_: Exception) {
+                        throw java.io.IOException("evenement SSE illisible")
+                    }
                     val choices = d.optJSONArray("choices")
                     if (choices != null && choices.length() > 0) {
                         val ch = choices.optJSONObject(0)

@@ -844,7 +844,7 @@ object QwenEngineHost {
             val noDraft = System.getenv("HEXORA_NO_DRAFT") ?: "0"
             // Ne pas imposer 0.90 par defaut : laisser le seuil natif MobiInfer (0.30 Q4_0 cache <=140,
             // 0.20 <=64, adaptatif) ; surcharge possible via HEXORA_DRAFT_P_MIN.
-            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN")
+            val draftPMin = System.getenv("HEXORA_DRAFT_P_MIN")?.trim()
             try {
                 android.system.Os.setenv("HEXORA_NO_DRAFT", noDraft, true)
                 if (!draftPMin.isNullOrEmpty()) android.system.Os.setenv("HEXORA_DRAFT_P_MIN", draftPMin, true) else android.system.Os.unsetenv("HEXORA_DRAFT_P_MIN")

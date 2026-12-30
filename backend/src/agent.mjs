@@ -47,6 +47,8 @@ export class Agent {
     this.tools = tools;
     this.completeImpl = completeImpl;
     this.maxSteps = maxSteps;
+    this.busy = new Set();
+    this.deleted = new Set();
   }
 
   sessions() {
@@ -57,7 +59,26 @@ export class Agent {
     this.store.write('sessions', all);
   }
 
+  /**
+   * Une seule reponse a la fois par conversation : deux boucles paralleles partiraient de la meme
+   * copie de la session, et la derniere enregistree effacerait les messages de l'autre.
+   */
+  async exclusive(sessionId, emit, run) {
+    if (sessionId && this.busy.has(sessionId)) {
+      emit({ type: 'error', message: 'Une réponse est déjà en cours dans cette conversation.' });
+      return sessionId;
+    }
+    if (sessionId) this.busy.add(sessionId);
+    try {
+      return await run();
+    } finally {
+      if (sessionId) this.busy.delete(sessionId);
+    }
+  }
+
   save(session) {
+    // Conversation supprimee pendant une generation : ne pas la faire reapparaitre.
+    if (this.deleted.has(session.id)) return;
     session.updatedAt = Date.now();
     const all = this.sessions();
     all[session.id] = session;
@@ -101,6 +122,7 @@ export class Agent {
     const all = this.sessions();
     if (!all[id]) return false;
     delete all[id];
+    this.deleted.add(id);
     this.saveSessions(all);
     return true;
   }
@@ -181,6 +203,10 @@ export class Agent {
 
   /** Envoie un message utilisateur et diffuse les evenements SSE. Retourne l'id de session. */
   async runMessage(sessionId, text, emit, opts = {}) {
+    return this.exclusive(sessionId, emit, () => this.runMessageNow(sessionId, text, emit, opts));
+  }
+
+  async runMessageNow(sessionId, text, emit, opts) {
     let session = sessionId ? this.getSession(sessionId) : null;
     if (!session) session = this.createSession({ provider: opts.provider });
     if (opts.provider) this.setModel(session.id, opts.provider);
@@ -193,11 +219,11 @@ export class Agent {
     }
     if (session.pending) {
       if (/^(confirmer|oui|ok)$/i.test(clean)) {
-        await this.confirm(session.id, true, emit, { signal: opts.signal });
+        await this.confirmNow(session.id, true, emit, { signal: opts.signal });
         return session.id;
       }
       if (/^(annuler|non)$/i.test(clean)) {
-        await this.confirm(session.id, false, emit, { signal: opts.signal });
+        await this.confirmNow(session.id, false, emit, { signal: opts.signal });
         return session.id;
       }
       emit({ type: 'error', message: 'Une action est en attente de confirmation. Reponds Confirmer ou Annuler.' });
@@ -269,6 +295,10 @@ export class Agent {
 
   /** Regenere la derniere reponse : retire les messages assistant/outil finaux et relance la boucle. */
   async regenerate(sessionId, emit, opts = {}) {
+    return this.exclusive(sessionId, emit, () => this.regenerateNow(sessionId, emit, opts));
+  }
+
+  async regenerateNow(sessionId, emit, opts) {
     const session = this.getSession(sessionId);
     if (!session) return emit({ type: 'error', message: 'Session introuvable.' });
     if (session.pending) return emit({ type: 'error', message: 'Une action est en attente de confirmation.' });
@@ -283,6 +313,10 @@ export class Agent {
 
   /** Edite un message utilisateur (index dans messages) et relance a partir de la. */
   async editMessage(sessionId, index, text, emit, opts = {}) {
+    return this.exclusive(sessionId, emit, () => this.editMessageNow(sessionId, index, text, emit, opts));
+  }
+
+  async editMessageNow(sessionId, index, text, emit, opts) {
     const session = this.getSession(sessionId);
     if (!session) return emit({ type: 'error', message: 'Session introuvable.' });
     if (session.pending) return emit({ type: 'error', message: 'Une action est en attente de confirmation.' });
@@ -448,6 +482,10 @@ export class Agent {
 
   /** Confirme ou annule l'action en attente, puis reprend la boucle (meme flux SSE). */
   async confirm(sessionId, approve, emit, opts = {}) {
+    return this.exclusive(sessionId, emit, () => this.confirmNow(sessionId, approve, emit, opts));
+  }
+
+  async confirmNow(sessionId, approve, emit, opts) {
     const session = this.getSession(sessionId);
     if (!session) {
       emit({ type: 'error', message: 'Session introuvable.' });
@@ -507,6 +545,13 @@ export class Agent {
       const call = calls[i];
       const tool = this.tools.get(call.toolId);
       emit({ type: 'tool_start', id: call.id, toolId: call.toolId, args: call.args });
+      if (call.invalidArgs) {
+        const msg = `Arguments illisibles pour ${call.toolId} : action non executee. Renvoie un objet JSON valide.`;
+        session.messages.push({ role: 'tool', tool_call_id: call.id, content: `ERREUR: ${msg}` });
+        this.save(session);
+        emit({ type: 'tool_end', id: call.id, toolId: call.toolId, ok: false, text: msg, durationMs: 0 });
+        continue;
+      }
       if (tool?.confirm) {
         const task = this.ensureTask(session);
         const key = this.actionKey(call);
