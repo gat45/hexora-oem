@@ -7,7 +7,7 @@ Date : 2026-12-30. Appareil : OnePlus 15 (CPH2747), Hexagon v81. App : `com.hexo
 - **Cause :** une boucle du code DSP, vectorisée par clang 19, salit une ligne de cache qui appartient à un autre tenseur. Le vidage de fin de lot remet alors d'anciennes valeurs sur les numéros d'experts de la couche 0.
 - **Correctif :** une directive de compilation sur cette boucle, commit `57700555`.
 - **Validation :** 30 démarrages naturels réussis sur 30 avec le correctif, 8 sur 15 sans.
-- **État :** l'app corrigée est construite et signée. **Elle n'est pas encore installée**, car le téléphone sert à d'autres mesures.
+- **État :** l'app corrigée est **installée depuis le 30/12 à 16:03**. Contrôle : **12 démarrages réussis sur 12**, du premier coup.
 - **Débits :** l'app officielle 0.5.15 est plus rapide qu'Hexora de 2 à 33 % selon le test, avec le même modèle Q4_0 (réserves en section 6).
 
 ## 2. Cause
@@ -77,8 +77,8 @@ Relevé complet : `artifacts/demarrage_qwen_essais_20261230.txt`.
 - Base : l'APK installé, construit le 30/12 à 13:57 (empreinte en section 8).
 - Seule différence de contenu : `lib/arm64-v8a/libggml-htp-v81.so`.
 - Même certificat de signature, donc mise à jour possible sans effacer les données.
-- **Installation en attente.** À 15:16, deux séries de mesures ont démarré ensemble sur le téléphone : `qwen_server_bench.py` et `tools/gpu_matrix_test.py`. Leurs vitesses relevées pendant ce chevauchement sont douteuses.
-- **À faire dans le projet :** `android-app/app/src/main/jniLibs/arm64-v8a/libggml-htp-v81.so` est encore l'ancienne version. Sans remplacement, la prochaine construction ramènera la panne. Ce dossier est ignoré par Git.
+- **Installation faite le 30/12 à 16:03**, par-dessus l'app précédente. Seule `libggml-htp-v81.so` diffère entre les deux APK ; signature identique, modèles intacts. Les 12 démarrages de contrôle ont tous réussi, sans nouvel essai. Sur les 36 demandes qui ont suivi, 35 ont abouti ; une a été refusée (erreur 503) parce que la réserve de mémoire du moteur était atteinte. Ce refus est distinct de la panne de démarrage et sa cause n'est pas encore établie.
+- **Projet mis à jour :** `android-app/app/src/main/jniLibs/arm64-v8a/libggml-htp-v81.so` est maintenant la version corrigée. Ce dossier est ignoré par Git : une autre copie du projet doit recevoir la même bibliothèque.
 
 ## 6. Débits : app officielle et Hexora
 
@@ -114,8 +114,8 @@ Réserves :
 - REA a servi à identifier les fichiers, la signature et les dépendances. Le désassemblage vient des outils du SDK Hexagon.
 
 ## 7. Reste à faire
-1. Installer l'app corrigée, puis faire une dizaine de démarrages de contrôle.
-2. Remplacer la bibliothèque dans `jniLibs`.
+1. ~~Installer l'app corrigée, puis faire une dizaine de démarrages de contrôle.~~ Fait : 12 sur 12.
+2. ~~Remplacer la bibliothèque dans `jniLibs`.~~ Fait le 30/12.
 3. Signaler tout de suite la mort du moteur au client HTTP, au lieu d'attendre 30 s. Non corrigé.
 4. Tester le correctif avec `p_min` 0,30 et le cache à 96.
 5. Refaire la comparaison de vitesse à température et longueur de réponse égales, sans autre test en parallèle.
@@ -149,7 +149,7 @@ Réserves :
 |---|---|
 | `demarrage-moteur-qwen.md` | Note technique |
 | `libggml-htp-v81-fix-demarrage.so` | Bibliothèque DSP corrigée |
-| `hexora-fix-demarrage.apk` | App corrigée, prête à installer |
+| `hexora-fix-demarrage.apk` | App corrigée, installée le 30/12 à 16:03 |
 | `essais-forces.log`, `essais-naturels.log` | Journaux bruts |
 | `valide.py`, `coldloop_v2.py` | Scripts d'essai |
 | `bskel.sh`, `verif.sh` | Compilation et contrôle du code DSP |
