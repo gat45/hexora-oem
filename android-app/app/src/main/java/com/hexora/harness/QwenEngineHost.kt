@@ -53,6 +53,9 @@ object QwenEngineHost {
     private var cachedEngine: com.mobiinfer.demo.LlamaEngine? = null
     private var cachedInitDone = false
     @Volatile private var activeR4 = ""
+    @Volatile private var verifiedTicket: R4Session.Ticket? = null
+    @Volatile private var r4SetupMs = 0L
+    private val processInstance = java.util.UUID.randomUUID().toString()
     @Volatile private var hasSuccessfulLoad = false
     private var engineGeneration = -1
     private class StopResult(val latch: CountDownLatch, val report: AtomicReference<String>)
@@ -560,6 +563,7 @@ object QwenEngineHost {
                         detail = "nettoyage: $report"
                     }
                     stats = ""
+                    verifiedTicket = null
                     activeR4 = ""
                 }
                 sr.latch.countDown()
@@ -609,13 +613,24 @@ object QwenEngineHost {
 
     /** Relevé structuré actualisé à la demande (sans secret) : stats MoE, perf, télémétrie API. */
     fun telemetry(): String {
-        val e = synchronized(lock) { engine }
         val o = JSONObject()
-        o.put("engine_loaded", e != null)
-        o.put("lora_r4_sha256", activeR4)
-        o.put("lora_r4_confirmed", activeR4.isNotEmpty() && System.getenv("HEXORA_R4_ACK")?.endsWith("/" + activeR4 + ".gguf") == true)
-        o.put("vision_loaded", synchronized(lock) { visionLoadedGeneration == engineGeneration && engineGeneration >= 0 })
-        o.put("generation", generation)
+        val e = synchronized(lock) {
+            val ticket = verifiedTicket
+            val digest = activeR4
+            val live = !stopRequested && !poisoned && engine != null && engineGeneration == generation
+            o.put("engine_loaded", engine != null)
+            o.put("engine_live", live)
+            o.put("process_instance", processInstance)
+            o.put("lora_r4_sha256", digest)
+            o.put("lora_r4_setup_ms", r4SetupMs)
+            o.put("lora_r4_confirmed", live && ticket != null && ticket.digest == digest &&
+                runCatching { ticket.verify() }.isSuccess)
+            o.put("lora_r4_off", live && digest.isEmpty() && ticket == null &&
+                System.getenv("HEXORA_R4_ACK").isNullOrEmpty() && System.getenv("HEXORA_R4_PATH").isNullOrEmpty())
+            o.put("vision_loaded", visionLoadedGeneration == engineGeneration && engineGeneration >= 0)
+            o.put("generation", generation)
+            engine
+        }
         if (e == null) return o.toString()
         o.put("moe_stats", runCatching { e.nativeMoeStats() }.getOrNull() ?: JSONObject.NULL)
         o.put("perf_stats", runCatching { e.readPerformanceStatsNative()?.toList() }.getOrNull() ?: JSONObject.NULL)
@@ -810,7 +825,10 @@ object QwenEngineHost {
         try {
             activeR4 = ""
             state = "vérification LoRA R4"
+            verifiedTicket = null
+            val setupStart = android.os.SystemClock.elapsedRealtime()
             val r4 = R4Session.configure(context, model, experts, reloadAttempt) { cancelled(gen) }
+            r4SetupMs = android.os.SystemClock.elapsedRealtime() - setupStart
             if (cancelled(gen)) return
             state = "chargement bibliothèques"
             val nativeDir = context.applicationInfo.nativeLibraryDir
@@ -929,6 +947,7 @@ object QwenEngineHost {
                         Log.e(TAG, state)
                     } else {
                         r4?.verify()
+                        verifiedTicket = r4
                         activeR4 = r4?.digest.orEmpty()
                         if (r4 != null) stats += "\nlora_r4_sha256=" + r4.digest
                         success = true
