@@ -45,6 +45,10 @@ for w in (1,2):
             for i,x in enumerate(shadow):
                 if 'HX45 shadow ' in x:shadow[i]=x.replace('rel_l2=0.011','rel_l2=800');break
             reject(lambda:run(shadow))
+            badmax=lines.copy()
+            for i,x in enumerate(badmax):
+                if 'HX45 shadow ' in x:badmax[i]=x.replace('max_abs=0.002','max_abs=0.0501');break
+            reject(lambda:run(badmax))
             noshadow=[x for x in lines if 'HX45 shadow ' not in x]
             reject(lambda:run(noshadow))
         jumped=lines.copy()
