@@ -1,0 +1,233 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -98,6 +98,8 @@
+     int32_t n_ctx       = 0;  // context size per slot
+     int32_t n_keep      = 0;
+     int32_t n_decoded   = 0;
++    int64_t hxdf_first_us = 0, hxdf_last_us = 0;
++    int hxdf_batches = 0;
+     int32_t n_remaining = -1;
+     int32_t i_batch     = -1;
+ 
+@@ -2964,6 +2966,15 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        // Count target-sampled IDs, not SSE chunks. Keep checkpoint time in the interval.
++        const char * hx_clock = std::getenv("HEXORA_DFLASH_CLOCK");
++        if (hx_clock && hx_clock[0] == '1' && hx_clock[1] == 0 && slot.task &&
++            slot.hxdf_first_us > 0 && slot.hxdf_last_us > slot.hxdf_first_us &&
++            slot.n_decoded > 1 && slot.hxdf_batches >= 2 && slot.hxdf_batches <= slot.n_decoded) {
++            SLT_INF(slot, "HXDF clock task=%d tokens=%d batches=%d us=%lld\n",
++                    int(slot.task->id), int(slot.n_decoded), slot.hxdf_batches,
++                    (long long)(slot.hxdf_last_us - slot.hxdf_first_us));
++        }
+         q4trace::summary("final_response");
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+@@ -4483,6 +4494,8 @@
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.t_start_process_prompt = ggml_time_us();
+                         slot.t_start_generation = 0;
++                        slot.hxdf_first_us = slot.hxdf_last_us = 0;
++                        slot.hxdf_batches = 0;
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -5735,9 +5748,12 @@
+                 const int64_t t_current = ggml_time_us();
+ 
+                 slot.n_decoded += 1;
++                slot.hxdf_last_us = t_current;
++                ++slot.hxdf_batches;
+ 
+                 if (slot.n_decoded == 1) {
+                     slot.t_start_generation = t_current;
++                    slot.hxdf_first_us = t_current;
+                     slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+                     metrics.on_prompt_eval(slot);
+                 }
+@@ -6057,6 +6073,10 @@
+                     // TODO: set result.probs
+ 
+                     slot.n_decoded += 1;
++                    if (i == 0) {
++                        slot.hxdf_last_us = t_current;
++                        ++slot.hxdf_batches;
++                    }
+ 
+                     if (!process_token(result, slot)) {
+                         slot.print_timings();
+--- /dev/null
++++ b/common/hx_dflash.h
+@@ -0,0 +1,42 @@
++#pragma once
++#include "speculative-adaptive.h"
++
++// Single-stream Q4_0 linear DFlash only. Never change verifier, sampler or KV state.
++struct hx_dflash_policy {
++    bool enabled = false;
++    bool trace = false;
++    int level = 1; // 0: expand, 1: balanced, 2: contract
++    int pending = 0, cycles = 0, verified = 0, accepted = 0;
++
++    void reset() {
++        level = 1;
++        pending = cycles = verified = accepted = 0;
++    }
++
++    void mark(int n) { pending = (enabled || trace) && n > 0 && n <= 6 ? n : 0; }
++
++    void observe(int count) {
++        const int n = pending;
++        pending = 0; // a second callback cannot count a batch twice
++        if (!enabled || !n || count < 0 || count > n) return;
++        verified += n;
++        accepted += count;
++        if (++cycles < 4) return;
++        // Weight by actual proposals, never by the requested depth or text type.
++        // Dead band prevents alternating actions on small fluctuations.
++        if (accepted * 100 >= 70 * verified && level > 0) --level;
++        else if (accepted * 100 <= 45 * verified && level < 2) ++level;
++        cycles = verified = accepted = 0;
++    }
++
++    void apply(common_speculative_step_plan & plan, bool io, int minimum) const {
++        if (!enabled || plan.n_max <= 0) return;
++        constexpr float floor[] = {0.50f, 0.65f, 0.80f};
++        constexpr int cap[] = {6, 5, 3};
++        // The I/O planner owns depth including k=0. Never feed it a reduced caller cap.
++        if (!io) plan.n_max = std::min(plan.n_max, std::max(minimum, cap[level]));
++        plan.p_min = std::max(plan.p_min, floor[level]);
++        if (plan.n_max <= plan.n_base_pos) plan.p_min_ext = 0.0f;
++        else if (plan.p_min_ext > 0) plan.p_min_ext = std::max(plan.p_min_ext, plan.p_min);
++    }
++};
+--- a/common/common.h
++++ b/common/common.h
+@@ -382,6 +382,8 @@
+     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+ 
+     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
++    bool hx_adaptive = false;
++    bool hx_trace = false;
+ };
+ 
+ // Resolve the A4 block shape from the raw flags. This is intentionally independent of the model:
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,6 +1,7 @@
+ #include <cmath>
+ #include "speculative.h"
+ #include "speculative-adaptive.h"
++#include "hx_dflash.h"
+ #include "speculative-ngram.h"
+ #include "common-runtime-config.h"
+ 
+@@ -1159,6 +1160,7 @@
+ 
+ // DFlash: block-diffusion drafting with a draft-side KV cache injection
+ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
++    hx_dflash_policy hx;
+     // G2-A4 freezes the confidence truncation off (p_min == 0): a fixed-size block with a
+     // truncated candidate list would desync the proposal count from the block layout.
+     bool p_min_is_greedy() const { return params.p_min == 0.0f; }
+@@ -1725,6 +1727,15 @@
+ 
+         // Configure Stage-3 Conditional Dynamic DDTree (default OFF, gated on LLAMA_SPEC_DDTREE=1).
+         ddtree_cfg = common_speculative_resolve_ddtree_config(this->params);
++        hx.enabled = this->params.hx_adaptive && adapt_cfg.enabled && n_seq == 1 &&
++                !is_dspark && !a4_armed && !ddtree_cfg.enabled && !adapt_len_cfg.enabled &&
++                this->params.n_max <= 6;
++        hx.trace = this->params.hx_trace && n_seq == 1;
++        if (this->params.hx_adaptive || hx.trace) {
++            LOG_INF("HXDF active=%d min=%d base=%d cap=%d p_base=%.3f\n",
++                    int(hx.enabled), int(this->params.n_min), int(adapt_cfg.n_base),
++                    int(adapt_cfg.n_max_cap), double(adapt_cfg.p_min_base));
++        }
+         if (ddtree_cfg.enabled) {
+             if (a4_armed) {
+                 LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 ignored because G2-A4 pool mode is active\n", __func__);
+@@ -1792,6 +1803,7 @@
+             return;
+         }
+         adapt_state[seq_id].reset(adapt_cfg);
++        if (hx.enabled || hx.trace) hx.reset();
+         io_adapt_state[seq_id].reset();
+         io_step_start_us[seq_id] = 0;
+         io_step_caller_cap[seq_id] = 0;
+@@ -2578,6 +2590,7 @@
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             ngram_last_step[seq_id] = 0;
++            if (hx.enabled || hx.trace) hx.pending = 0;
+             if (dp.ddtree_result != nullptr) {
+                 dp.ddtree_result->clear();
+             }
+@@ -2721,6 +2734,15 @@
+                         dp.eff_window_slots, dp.window_pressure_shrunk);
+                 io_step_active[seq_id]      = 0;
+                 io_zero_step_active[seq_id] = 0;
++            }
++            if (hx.enabled || hx.trace) {
++                const int before = plan.n_max;
++                hx.apply(plan, use_io_adapt, params.n_min);
++                if (hx.trace) {
++                    LOG_INF("HXDF plan active=%d io=%d level=%d native=%d n_max=%d p_min=%.3f ext=%.3f\n",
++                            int(hx.enabled), int(use_io_adapt), hx.level, before,
++                            int(plan.n_max), double(plan.p_min), double(plan.p_min_ext));
++                }
+             }
+             // For multi-sequence batches, keep the draft block size uniform across sequences so
+             // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
+@@ -3321,6 +3343,9 @@
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
++        if (hx.enabled || hx.trace) {
++            hx.mark(ngram_last_step[seq_id] ? 0 : int(n_verified));
++        }
+         if (ngram_last_step[seq_id]) {
+             ngram_state[seq_id].on_verified((int32_t) n_verified);
+         } else if (io_step_active[seq_id]) {
+@@ -3353,6 +3378,7 @@
+             ngram_last_step[seq_id] = 0;
+         }
+         adapt_state[seq_id].last_n_verified = 0;
++        if (hx.enabled || hx.trace) hx.pending = 0;
+         io_step_active[seq_id]   = 0;
+         io_last_verified[seq_id] = 0;
+         if (!a4_armed) {
+@@ -3372,6 +3398,13 @@
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
++        }
++        if (hx.enabled || hx.trace) {
++            if (!is_other && !ngram_last_step[seq_id] && hx.pending > 0) {
++                if (hx.trace) LOG_INF("HXDF verify n=%d accepted=%d\n", hx.pending, int(n_accepted));
++                hx.observe(int(n_accepted));
++            }
++            hx.pending = 0;
+         }
+         if (!is_other) {
+             if (ngram_last_step[seq_id]) {
+--- a/Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp
++++ b/Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp
+@@ -2451,6 +2451,16 @@
+                  p.speculative.draft.p_min, physical_cache_slots);
+         }
+         const auto eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
++        const char * hx_adapt = std::getenv("HEXORA_DFLASH_ADAPTIVE");
++        const char * hx_trace = std::getenv("HEXORA_DFLASH_TRACE");
++        p.speculative.draft.hx_adaptive = hx_adapt && std::string(hx_adapt) == "1" &&
++                is_q4_0_layer && dft_in.is_dflash && resolved_adaptive &&
++                cfg_draft_n_max <= 0 && cfg_draft_p_min < 0.0f && !eff_ddtree.enabled;
++        p.speculative.draft.hx_trace = hx_trace && std::string(hx_trace) == "1";
++        if (hx_adapt || p.speculative.draft.hx_trace) {
++            LOGi("HXDF eligible=%d fixed_n=%d override_p=%.3f",
++                 int(p.speculative.draft.hx_adaptive), cfg_draft_n_max, double(cfg_draft_p_min));
++        }
+         LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f ddtree=%d rows=%d temp=%.2f top_k=%d)",
+              resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
+              eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),
