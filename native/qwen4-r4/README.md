@@ -47,7 +47,7 @@ PYTHONPATH="$HEXORA/runtime/qwen4_lora" python3 test_profile.py
 Utiliser Python 3 et NumPy sur l’appareil avec accès autorisé au pack stabilisé, aux bibliothèques et au périphérique. Les fichiers de jetons comprennent préfixe et suite de référence protégée. Ne pas exécuter deux moteurs en parallèle. Le lanceur place lui-même les variables du mode dans le processus fils. Les chemins de sortie privés doivent être neufs.
 
 ~~~sh
-for mode in shadow serial62 mix62
+for mode in control shadow serial62 mix62
 do
   python3 profile.py "$HEXORA" ./hx-r4-ns "$PACK" "$R4" "$TOKENS" "$RUN-$mode" "$SLOTS" "$mode" || exit 1
 done
@@ -71,7 +71,7 @@ Supplément du 29 décembre. Compilation objet de probe_ns.cpp avec les en-tête
 
 Le supplément strict ci-dessous remplace la limitation précédente sur les poids. Il est réservé à un build de diagnostic mono-HTP. L’hôte et le DSP doivent être reconstruits ensemble depuis une copie isolée. L’identifiant d’interface est distinct. Ne pas installer ces binaires sur l’APK stable.
 
-Depuis native/qwen4-r4, utiliser un dossier OUT neuf et un FORK jetable. Pour une base publique propre, la révision IPADS-SAI/Mobiinfer-Android e41bd9d29c2ca7c80d7116e5eefb6cadcc7297d6 correspond aux fichiers d’entrée du patch de 460e63f. oem_diff.py vérifie le blob, décode le patch et exclut le fichier .orig. Pour un fork déjà équipé, sauter les étapes déjà appliquées. Vérifier les contextes dans cet ordre. Chaque script produit un nouveau fichier et ne modifie pas le fork.
+Depuis native/qwen4-r4, utiliser un dossier OUT neuf et un FORK jetable. Pour une base publique propre, la révision IPADS-SAI/Mobiinfer-Android e41bd9d29c2ca7c80d7116e5eefb6cadcc7297d6 correspond aux fichiers d’entrée du patch de 74b38da. oem_diff.py vérifie le blob, décode le patch et exclut le fichier .orig. Pour un fork déjà équipé, sauter les étapes déjà appliquées. Vérifier les contextes dans cet ordre. Chaque script produit un nouveau fichier et ne modifie pas le fork.
 
 ~~~sh
 set -eu
@@ -95,7 +95,7 @@ apply_checked "$OUT/htp.diff"
 Utiliser des chemins absolus pour OUT et FORK. Après reconstruction de la bibliothèque hôte, du skel v81 et de la sonde, lancer le profil sur l’appareil avec les chemins locaux du même pack. La commande suivante suppose un environnement Python et NumPy capable d’exécuter la sonde Android.
 
 ~~~sh
-for mode in shadow serial62 mix62
+for mode in control shadow serial62 mix62
 do
     python3 profile.py "$HEXORA" ./hx-r4-ns "$PACK" "$R4" "$TOKENS" "$RUN-$mode" "$SLOTS" "$mode" --htp-weights || exit 1
 done
@@ -104,3 +104,11 @@ done
 Le mode strict active HEXORA_HTP_WEIGHTS=1 dans les seuls processus de sonde. Il refuse les callbacks concurrents et le streaming KV. Il vérifie les 8 valeurs FP32 finales au point de pondération, les identifiants ordonnés et la couverture de chaque lot synchronisé. Les valeurs sont comparées bit à bit entre largeurs et bras. Un écart peut provenir d’un arrondi et doit être examiné avant toute conclusion. Les logs contiennent les valeurs brutes. Garder ces fichiers locaux. Aucun remplacement par une référence CPU. Un calcul délégué au CPU, une adresse DSP étendue inaccessible ou une file sans espace libre empêchent la validation. Le mode historique sans option conserve son comportement avec htp_weights_verified=false.
 
 Le supplément q40_defaults.py est indépendant de l’oracle. Il corrige la priorité du seuil à 64 slots physiques pour Q4_0 et conserve les surcharges explicites. Le journal HXQ40 distingue seuil automatique et effectif, profondeur de départ et plafond adaptatif. Les valeurs de temps du profil incluent la collecte et les écritures. Mesurer le débit de production séparément avec la même politique.
+
+## Comparaison des quatre modes avec MobiInfer
+
+Le témoin externe est distinct de control. compare_mobi.py lit un dossier d’exports existant. Il ne lance pas d’APK et ne transforme pas les débits SSE en temps de calcul. Le contrat complet est illustré par test_compare_mobi.py, dont les données sont artificielles.
+
+- runs.json contient un ou plusieurs cycles MobiInfer, control, shadow, serial62, mix62 puis ordre inverse. Chaque essai utilise un processus neuf. Utiliser les identités réelles des binaires et le même pack Q4_0, la même politique, les mêmes jetons et le même contexte. Garder le LoRA désactivé pour la comparaison de débit.
+- Les dossiers 0, 1, etc. contiennent tokens.npy, ids.npy, weights.npy et logits.npy de la passe oracle à préfixe imposé pour chaque bras. Les traces doivent provenir du backend HTP sans split. Un APK sans export oracle ne peut servir de référence de précision.
+- Mesurer séparément les N−1 intervalles natifs de décodage hors instrumentation. Un événement SSE ne garantit pas un jeton. L’analyseur refuse les différences bit à bit, les couples incomplets, les mesures thermiques incompatibles et le même binaire utilisé comme témoin et candidat. Il ne vérifie pas indépendamment la provenance des exports. Les temps de profile.py ne conviennent pas aux mesures de production.

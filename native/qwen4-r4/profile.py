@@ -6,9 +6,9 @@ from routes import routes,compare,require
 def main():
     strict=sys.argv[-1]=='--htp-weights'
     args=sys.argv[1:-1] if strict else sys.argv[1:]
-    if len(args)!=8:sys.exit('profile.py HEXORA_ROOT PROBE_NS PACK R4 TOKENS NEW_OUT SLOTS shadow|serial62|mix62 [--htp-weights]')
+    if len(args)!=8:sys.exit('profile.py HEXORA_ROOT PROBE_NS PACK R4 TOKENS NEW_OUT SLOTS control|shadow|serial62|mix62 [--htp-weights]')
     root,probe,pack,adapter,tokens,out,slots,mode=args
-    require(mode in ('shadow','serial62','mix62'),'select one backend')
+    require(mode in ('control','shadow','serial62','mix62'),'select one backend')
     os.umask(0o077)
     src=Path(root)/'runtime/qwen4_lora'
     require(hashlib.sha256((src/'q4.py').read_bytes()).hexdigest()=='e908cbdda1b356393304253235fb38dc2014f207e8c089490daafbe6adcf2aee','unexpected q4.py')

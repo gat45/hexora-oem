@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as td:
     info=dict(v=128,bundle='a'*64,stride=1769472)
     src=Path(q4.__file__).resolve().parents[2]
     import subprocess
-    for mode in ('shadow','serial62','mix62'):
+    for mode in ('control','shadow','serial62','mix62'):
         args=['profile',src,root/'probe',root,root/'r4',root/'tokens',root/mode,'32',mode]
         with patch.object(sys,'argv',list(map(str,args))),patch.object(q4,'identity',return_value=info),patch.object(subprocess,'run',fake),contextlib.redirect_stdout(io.StringIO()):
             runpy.run_path(str(Path(__file__).with_name('profile.py')),run_name='__main__')
@@ -59,4 +59,4 @@ with tempfile.TemporaryDirectory() as td:
                     assert len(results)==2 and all(r['htp_weights_verified'] for r in results)
                     assert not list(dest.rglob('*.z'))
 print('PASS strict HTP synthetic profiler, missing layer and one-bit weight drift rejected')
-print('PASS simulated profiler 3 modes x 2 widths x 3 arms')
+print('PASS simulated profiler 4 modes x 2 widths x 3 arms')

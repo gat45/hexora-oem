@@ -4,7 +4,7 @@ def require(ok,msg):
     if not ok: raise ValueError(msg)
 
 def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
-    require(width in (1,2) and 1<=total<=4096 and mode in ('shadow','serial62','mix62'),'geometry')
+    require(width in (1,2) and 1<=total<=4096 and mode in ('control','shadow','serial62','mix62'),'geometry')
     require(slots_capacity>=8 and slots_capacity<=256,'capacities')
     maps={};gpu={};shadow={};epochs=[];times=[];eligible=False
     last_key=None
@@ -64,7 +64,7 @@ def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
             last_key=key
             require(key not in maps and 0<=l<40 and 0<=r<n<=width,str(key))
             require(len(ids)==len(set(ids))==8 and min(ids)>=0 and max(ids)<256,'bad top8 '+str(key))
-            require(count==(6 if l==0 and mode!='shadow' else 8),'wrong backend '+str(key))
+            require(count==(6 if l==0 and mode in ('serial62','mix62') else 8),'wrong backend '+str(key))
             require(len(slots)==8 and len(set(slots[:count]))==count and
                     min(slots[:count])>=0 and max(slots[:count])<slots_capacity and
                     slots[count:]==(-1,)*(8-count),'bad slots '+str(key))
@@ -83,14 +83,14 @@ def routes(lines,width,total,mode,candidate=False,slots_capacity=256):
                 key=e,l,r
                 require(key in maps and maps[key][2]==n,'missing '+str(key))
                 ids,slots,_=maps[key]
-                if l==0:
+                if l==0 and mode!='control':
                     if mode=='shadow':
                         require(shadow.get((e,r))==(ids[7],slots[7]),'shadow not executed')
                         require((e,r) in shadow_num,'shadow numeric missing')
                     else:
                         require(gpu.get((e,r))==ids[6:],'GPU join missing')
                 result.append(ids)
-    require(len(maps)==40*total and len(shadow)+len(gpu)==total,'extra trace')
+    require(len(maps)==40*total and len(shadow)+len(gpu)==(0 if mode=='control' else total),'extra trace')
     require(set(shadow_num)==set(shadow),'shadow numeric count')
     return result,dict(instrumented_tok_s=total*1e6/sum(t[2] for t in times),rss_peak_kib=max(t[3] for t in times))
 

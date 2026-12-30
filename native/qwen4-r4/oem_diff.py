@@ -1,11 +1,11 @@
-"""Decode the tracked 460e63f patch to a NEW diff. Never materialize old .orig files."""
+"""Decode the tracked 74b38da patch to a NEW diff. Never materialize old .orig files."""
 from pathlib import Path
 import hashlib,sys
 
 def build(source):
     raw=source.read_bytes()
     oid=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
-    if oid!='a0cb2e0d5686c9537e7d4cf669ba917bbdab68ce':
+    if oid!='b9e55fa229f66b27db2cbc51739f3e978463045d':
         raise ValueError('unexpected OEM revision; check Q4_0 and fastpath settings')
     text=raw.decode('utf-16').replace('\r\n','\n').encode('cp850').decode('utf-8')
     parts=text.split('diff --git ')
