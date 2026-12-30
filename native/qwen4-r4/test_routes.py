@@ -41,6 +41,10 @@ for w in (1,2):
                     p=x.split();p[5]='777';p[6]='888';gpu[i]=' '.join(p);break
             reject(lambda:run(gpu))
         if mode=='shadow':
+            run([x.replace("max_abs=0.002","max_abs=0.05") for x in lines])
+            for field in ("max_abs=0.051","max_abs=nan","max_abs=-0.001"):
+                reject(lambda:run([x.replace("max_abs=0.002",field) for x in lines]))
+            reject(lambda:run([x.replace("weight_write_bytes=0","weight_write_bytes=0.1") for x in lines]))
             shadow=lines.copy()
             for i,x in enumerate(shadow):
                 if 'HX45 shadow ' in x:shadow[i]=x.replace('rel_l2=0.011','rel_l2=800');break
