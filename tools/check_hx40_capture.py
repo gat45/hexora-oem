@@ -18,14 +18,18 @@ def inspect(path, epoch, pid_filter=None):
         for line in f:
             if "HX40 " not in line:
                 continue
-            mpid = re.search(r"\(\s*(\d+)\)", line)
-            if mpid:
-                pids.add(mpid.group(1))
-                if pid_filter is not None and mpid.group(1) != str(pid_filter):
-                    continue
             d = dict(re.findall(r"(\w+)=(\S+)", line))
-            if d.get("epoch") != epoch:
+            if d.get("epoch") != str(epoch):
                 continue
+            prefix=line.split("HX40 ",1)[0]
+            m=re.search(r"\(\s*(\d+)\)",prefix) or re.search(
+                r"^\s*(?:\d{4}-)?\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+",prefix)
+            pid=m.group(1) if m else d.get("pid","unknown")
+            if pid_filter is not None and pid!=str(pid_filter):
+                continue
+            pids.add(pid)
+            if "HX40 READ_A" in line:
+                issues.append("read_a")
             if "HX40 SHAPE" in line:
                 issues.append("shape")
             if "HX40 INVALID" in line:
@@ -52,9 +56,11 @@ def inspect(path, epoch, pid_filter=None):
                 issues.append("duplicate_ids")
             seen.add((layer, row))
             bad.extend((layer, row, k, x) for k, x in enumerate(ids) if not 0 <= x < limit)
+    if len(pids)>1:issues.append("mixed_pids")
+    if len(set(counts.values()))>1:issues.append("mixed_widths")
     missing = sorted(set(range(40)) - counts.keys())
     holes = sum(counts.values()) - len(seen)
-    print("IDs", len(seen) * 8, "first_observed", min(bad, default=None),
+    print("IDs", len(seen) * 8, "first_observed", bad[0] if bad else None,
           "missing", missing, "row_gaps", holes, "issues", issues,
           "pids", sorted(pids)[:8])
     return 2 if bad or "duplicate_ids" in issues else 1 if missing or holes or issues else 0

@@ -9,6 +9,7 @@ Pour chaque p_min et chaque repetition :
 Ecrit un JSON incremental dans le chemin passe en argument.
 """
 import json
+import tempfile
 import os
 import re
 import subprocess
@@ -19,8 +20,10 @@ import urllib.request
 ADB = r"C:\Program Files\platform-tools\adb.exe"
 SERIAL = "3B15BK0067A00000"
 APK_PKG = "com.hexora.harness"
-TOK = open(r"E:\temp\opencode\token.txt").read().strip()
-H = {"X-Hexora-Token": TOK, "Content-Type": "application/json"}
+def headers():
+    with open(os.environ.get("HEXORA_TOKEN_FILE",r"E:\temp\opencode\token.txt"),encoding="utf-8-sig") as f:
+        return {"X-Hexora-Token":f.read().strip(),"Content-Type":"application/json"}
+
 BASE = "http://127.0.0.1:8790"
 RUNTIME_LOG = "/data/user/0/com.hexora.harness/files/models/qwen4-35b-a3b-q40/models/runtime.log"
 PROMPTS = [
@@ -31,7 +34,7 @@ PROMPTS = [
 
 def adb(*args, timeout=30, text=True):
     cmd = [ADB, "-s", SERIAL, *args]
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
     out = p.stdout.decode("utf-8", "replace") if text else p.stdout
     err = p.stderr.decode("utf-8", "replace") if text else p.stderr
     return out, err
@@ -47,6 +50,8 @@ def sh_quote(s):
 
 
 def set_prop(pmin):
+    if pmin is not None and not re.fullmatch(r"(?:0(?:[.]\d+)?|1(?:[.]0+)?)",pmin):
+        raise ValueError("p_min outside [0,1]")
     if pmin is None:
         root_shell("setprop debug.mobiinfer.draft_p_min ''")
     else:
@@ -62,7 +67,7 @@ def restart_app():
 
 def get_status():
     try:
-        r = urllib.request.Request(BASE + "/qwen/status", headers=H)
+        r = urllib.request.Request(BASE + "/qwen/status", headers=headers())
         with urllib.request.urlopen(r, timeout=10) as x:
             return x.read().decode("utf-8", "replace")
     except Exception as e:
@@ -84,7 +89,7 @@ def wait_ready(limit=45):
 
 def complete(prompt, max_tokens):
     body = json.dumps({"prompt": prompt, "max_tokens": max_tokens}).encode()
-    r = urllib.request.Request(BASE + "/qwen/complete", data=body, headers=H, method="POST")
+    r = urllib.request.Request(BASE + "/qwen/complete", data=body, headers=headers(), method="POST")
     t0 = time.time()
     try:
         with urllib.request.urlopen(r, timeout=120) as x:
@@ -98,16 +103,18 @@ def complete(prompt, max_tokens):
 def parse_runtime_acceptance(before_bytes):
     try:
         out = root_shell(f"cat {RUNTIME_LOG}", timeout=15)
-        chunk = out[before_bytes:] if before_bytes and len(out) > before_bytes else out
+        if before_bytes is None or len(out)<before_bytes:
+            return {"error":"runtime.log rotated or missing baseline"}
+        chunk = out[before_bytes:]
         acc = [float(x) for x in re.findall(r"draft acceptance = ([0-9.]+)", chunk)]
         acc_gen = [(int(a), int(b)) for a, b in re.findall(r"draft acceptance = [0-9.]+ \(\s*(\d+) accepted /\s*(\d+) generated\)", chunk)]
-        pmin = re.findall(r"p_min=([0-9.]+)", chunk)
-        evals = [float(x) for x in re.findall(r"eval time = .*?\(\s*[0-9.]+ tokens per second\)", chunk)] if False else []
-        tps_timing = [float(x) for x in re.findall(r"eval time =.*?([0-9.]+) tokens per second", chunk)]
+        pmin = re.findall(r"HXQ40 .*?effective_p_min=([0-9.]+)", chunk)
+        if not pmin:pmin = re.findall(r"\bp_min=([0-9.]+)", chunk)
+        tps_timing = [float(x) for x in re.findall(r"(?<!prompt )eval time =.*?([0-9.]+) tokens per second", chunk)]
         return {
             "draft_acceptance": acc,
             "draft_accepted_generated": acc_gen,
-            "p_min_seen": pmin[:1],
+            "p_min_seen": sorted(set(pmin)),
             "eval_tps_timing": tps_timing,
             "runtime_log_len": len(out),
         }
@@ -127,8 +134,21 @@ def runtime_log_len():
     try:
         return len(root_shell(f"cat {RUNTIME_LOG}", timeout=15))
     except Exception:
-        return 0
+        return None
 
+def checkpoint(path,results):
+    # Reject corrupt history before starting a run. Publish only a complete JSON document.
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=os.path.dirname(os.path.abspath(path)),delete=False) as f:
+            tmp=f.name
+            json.dump(results,f,indent=2,allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+        tmp=None
+    finally:
+        if tmp is not None:os.unlink(tmp)
 
 def main():
     out_path = sys.argv[1] if len(sys.argv) > 1 else r"E:\temp\opencode\pmin_sweep_results.json"
@@ -136,48 +156,64 @@ def main():
     pmins = sys.argv[3].split(",") if len(sys.argv) > 3 else ["0.00", "0.55", "0.65", "0.75", "0.80", "0.85", "0.90", "0.95", "0.98"]
     results = []
     if os.path.exists(out_path):
-        try:
-            results = json.load(open(out_path, encoding="utf-8"))
-        except Exception:
-            results = []
-    for pmin in pmins:
-        set_prop(pmin)
-        for rep in range(1, reps + 1):
-            rec = {"pmin": pmin, "rep": rep, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
-            restart_app()
-            ok, first = wait_ready()
-            rec["ready"] = ok
-            rec["status_first"] = first
-            if not ok:
+        with open(out_path,encoding="utf-8") as history:
+            results=json.load(history)
+        if not isinstance(results,list):raise ValueError("invalid results history")
+    if reps<1:raise ValueError("repetitions")
+    try:
+        unlocked=adb("shell","cmd","user","is-user-unlocked","0")[0].strip()=="true"
+    except subprocess.CalledProcessError:
+        unlocked=adb("shell","am","get-started-user-state","0")[0].strip()=="RUNNING_UNLOCKED"
+    if not unlocked:
+        raise RuntimeError("CPH2747 verrouillé ou état utilisateur inconnu")
+    previous=root_shell("getprop debug.mobiinfer.draft_p_min").strip()
+    if previous and not re.fullmatch(r"(?:0(?:[.]\d+)?|1(?:[.]0+)?)",previous):
+        raise ValueError("Unexpected original draft property, leaving phone unchanged")
+    try:
+        for pmin in pmins:
+            set_prop(pmin)
+            for rep in range(1, reps + 1):
+                rec = {"pmin": pmin, "rep": rep, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+                previous_len=runtime_log_len()
+                restart_app()
+                ok, first = wait_ready()
+                rec["ready"] = ok
+                rec["status_first"] = first
+                if not ok:
+                    results.append(rec)
+                    checkpoint(out_path,results)
+                    print("SWEEP", pmin, rep, "NOT_READY", first, flush=True)
+                    continue
+                # petite stabilisation apres le warmup de controle
+                time.sleep(1)
+                before = runtime_log_len()
+                startup=parse_runtime_acceptance(previous_len)
+                prompts = []
+                for prompt, mt in PROMPTS:
+                    o = complete(prompt, mt)
+                    prompts.append({
+                        "max_tokens": mt,
+                        "ok": o.get("ok"),
+                        "completion_tokens": o.get("completion_tokens"),
+                        "ttft_ms": o.get("ttft_ms"),
+                        "decode_tps": o.get("decode_tps"),
+                        "total_ms": o.get("total_ms"),
+                        "wall_ms": o.get("wall_ms"),
+                        "text": (o.get("text") or "")[:60],
+                        "error": o.get("error"),
+                    })
+                rec["prompts"] = prompts
+                rec.update(parse_runtime_acceptance(before))
+                seen=startup.get("p_min_seen") or rec.get("p_min_seen",[])
+                rec["p_min_seen"]=seen
+                rec["p_min_confirmed"]=bool(seen) and all(abs(float(v)-float(pmin))<=1e-6 for v in seen)
+                rec["mem_note"] = sample_note()
                 results.append(rec)
-                json.dump(results, open(out_path, "w", encoding="utf-8"), indent=2)
-                print("SWEEP", pmin, rep, "NOT_READY", first, flush=True)
-                continue
-            # petite stabilisation apres le warmup de controle
-            time.sleep(1)
-            before = runtime_log_len()
-            prompts = []
-            for prompt, mt in PROMPTS:
-                o = complete(prompt, mt)
-                prompts.append({
-                    "max_tokens": mt,
-                    "ok": o.get("ok"),
-                    "completion_tokens": o.get("completion_tokens"),
-                    "ttft_ms": o.get("ttft_ms"),
-                    "decode_tps": o.get("decode_tps"),
-                    "total_ms": o.get("total_ms"),
-                    "wall_ms": o.get("wall_ms"),
-                    "text": (o.get("text") or "")[:60],
-                    "error": o.get("error"),
-                })
-            rec["prompts"] = prompts
-            rec.update(parse_runtime_acceptance(before))
-            rec["mem_note"] = sample_note()
-            results.append(rec)
-            json.dump(results, open(out_path, "w", encoding="utf-8"), indent=2)
-            print("SWEEP", pmin, rep, "tps=", [p.get("decode_tps") for p in prompts],
-                  "acc=", rec.get("draft_acceptance"), "pmin_seen=", rec.get("p_min_seen"), flush=True)
-    set_prop(None)
+                checkpoint(out_path,results)
+                print("SWEEP", pmin, rep, "tps=", [p.get("decode_tps") for p in prompts],
+                      "acc=", rec.get("draft_acceptance"), "pmin_seen=", rec.get("p_min_seen"), flush=True)
+    finally:
+        set_prop(previous or None)
     print("SWEEP DONE", out_path, "records=", len(results), flush=True)
 
 
