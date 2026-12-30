@@ -1,5 +1,5 @@
 """Compile the actual added hunks against simulated server objects."""
-import subprocess,tempfile
+import subprocess,tempfile,os
 from pathlib import Path
 src=(Path(__file__).parent/'r4.patch').read_text()
 moe,common=src.split('--- a/common/common.cpp')
@@ -9,6 +9,12 @@ m=added(moe).replace('        if (ok && hx_r4)', '        bool ok=load();\n     
 code=r"""
 #include <cassert>
 #include <cstdlib>
+#ifdef _WIN32
+static int setenv(const char* key,const char* value,int overwrite) {
+    return !overwrite && std::getenv(key) ? 0 : _putenv_s(key,value);
+}
+static int unsetenv(const char* key) {return _putenv_s(key,"");}
+#endif
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -63,7 +69,7 @@ int main(){
 }
 """
 with tempfile.TemporaryDirectory() as td:
-    exe=Path(td)/'test'
-    subprocess.run(['g++','-std=c++17','-Wall','-Werror','-fsanitize=undefined','-x','c++','-','-o',exe],input=code,text=True,check=True)
+    exe=Path(td)/('test.exe' if os.name=='nt' else 'test')
+    subprocess.run([os.environ.get('CXX','g++'),'-std=c++17','-Wall','-Werror',*([] if os.name=='nt' else ['-fsanitize=undefined']),'-x','c++','-','-o',exe],input=code,text=True,check=True)
     subprocess.run([exe],check=True)
 print('PASS simulated R4 off/on/retry/scale/attach failure/wrong target/conflict')
