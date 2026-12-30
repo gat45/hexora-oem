@@ -707,6 +707,22 @@ class BridgeService : Service() {
             c.connectTimeout = nowRem().coerceAtMost(5000L).toInt()
             c.readTimeout = nowRem().coerceAtMost(180000L).toInt()
             c.setRequestProperty("Content-Type", "application/json")
+            // Check the selector and the native receipt at both boundaries of this SSE request.
+            fun receipt(): JSONObject {
+                val selector = java.io.File(applicationContext.noBackupFilesDir, "qwen-r4/active.sha256")
+                val expected = if (selector.exists()) {
+                    check(selector.isFile && selector.length() in 64L..66L)
+                    selector.readText().trim().also { check(it.matches(Regex("[a-f0-9]{64}"))) }
+                } else ""
+                val t = JSONObject(QwenProcessClient.telemetry(applicationContext, nowRem().coerceAtMost(5000L)))
+                check(t.getBoolean("engine_live") && t.getString("lora_r4_sha256") == expected &&
+                    t.getBoolean(if (expected.isEmpty()) "lora_r4_off" else "lora_r4_confirmed")) {
+                    "État moteur ou reçu LoRA incohérent"
+                }
+                if (SystemClock.elapsedRealtime() >= deadlineMs) throw SocketTimeoutException("délai reçu R4")
+                return t
+            }
+            val before = receipt()
             val qwenKey = QwenProcessClient.currentLocalApiKey(applicationContext)
             if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
             val t0 = System.nanoTime()
@@ -756,6 +772,12 @@ class BridgeService : Service() {
                 }
             }
             val totalMs = (System.nanoTime() - t0) / 1_000_000L
+            val after = receipt()
+            check(before.getString("process_instance") == after.getString("process_instance") &&
+                before.getInt("generation") == after.getInt("generation") &&
+                before.getString("lora_r4_sha256") == after.getString("lora_r4_sha256")) {
+                "Session Qwen modifiée pendant la requête"
+            }
             if (!sawDone) {
                 return JSONObject().put("ok", false).put("error", "flux tronque sans marqueur [DONE]")
                     .put("text", sb.toString()).put("finish_reason", finish ?: JSONObject.NULL)
@@ -780,7 +802,7 @@ class BridgeService : Service() {
                 .put("prefill_tps", prefillTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps", decodeTps?.let { Math.round(it * 100) / 100.0 } ?: JSONObject.NULL)
                 .put("decode_tps_methode", "intervalles_visibles")
-            runCatching { o.put("natif", JSONObject(QwenProcessClient.telemetry(applicationContext))) }
+            o.put("natif", after)
             return o.toString()
         } catch (e: Exception) {
             return JSONObject().put("ok", false).put("error", "${e.javaClass.simpleName}: ${e.message}").toString()
