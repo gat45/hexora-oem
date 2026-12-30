@@ -112,3 +112,26 @@ Le témoin externe est distinct de control. compare_mobi.py lit un dossier d’e
 - runs.json contient un ou plusieurs cycles MobiInfer, control, shadow, serial62, mix62 puis ordre inverse. Chaque essai utilise un processus neuf. Utiliser les identités réelles des binaires et le même pack Q4_0, la même politique, les mêmes jetons et le même contexte. Garder le LoRA désactivé pour la comparaison de débit.
 - Les dossiers 0, 1, etc. contiennent tokens.npy, ids.npy, weights.npy et logits.npy de la passe oracle à préfixe imposé pour chaque bras. Les traces doivent provenir du backend HTP sans split. Un APK sans export oracle ne peut servir de référence de précision.
 - Mesurer séparément les N−1 intervalles natifs de décodage hors instrumentation. Un événement SSE ne garantit pas un jeton. L’analyseur refuse les différences bit à bit, les couples incomplets, les mesures thermiques incompatibles et le même binaire utilisé comme témoin et candidat. Il ne vérifie pas indépendamment la provenance des exports. Les temps de profile.py ne conviennent pas aux mesures de production.
+
+## HX47 expérimental · lancement anticipé mix62
+
+Depuis ce dossier, utiliser une copie neuve du fork OEM après R4, overlay HXNS et HTP. Avant le build natif avec HX47_ENABLED, tester puis appliquer une seule fois le supplément.
+
+~~~sh
+python3 test_hx47_overlap.py "$FORK"
+git -C "$FORK" apply --check "$PWD/hx47_overlap.patch"
+git -C "$FORK" apply "$PWD/hx47_overlap.patch"
+~~~
+
+Le test Linux compile les deux callbacks extraits et le véritable BatchFlight avec GGML, mappage et GPU simulés. Il ne valide ni le pilote ni le plan HTP. Le patch cible le code source du fork, sans modifier le patch OEM UTF-16. Si la base OEM contient déjà les défauts Q4_0 du rapport 59, ne pas réappliquer q40_defaults.py.
+
+Après reconstruction, définir HEXORA_HX47_PIPELINE=1 avant de lancer un **nouveau processus** mix62. Valeur par défaut 0. Ne jamais changer le mode d’un graphe vivant. En mode actif, le callback de mappage des six slots est appelé dans le kick construit à cet effet. Sur fenêtre chaude, le worker reçoit les copies privées avant le mappage. Sur fenêtre froide, le mappage reste premier. Vérifier early=1 dans les traces chaudes. Aucun split de l’évaluateur HTP.
+
+Comparer 0 et 1 avec des sorties neuves, les mêmes jetons imposés et le même adaptateur. Pour chaque lancement, conserver la valeur du drapeau avec le rapport.
+
+~~~sh
+HEXORA_HX47_PIPELINE=1 python3 profile.py "$HEXORA" "$PROBE_NS" "$PACK" "$R4" "$TOKENS" "$NEW_OUT" "$SLOTS" mix62 --htp-weights
+python3 overlap.py "$NEW_OUT/2/base.log"
+~~~
+
+Le journal doit contenir les lignes HX47 kick et joined d’un seul processus complet. Si moe_log est redirigé vers Android, fournir le journal correspondant filtré par PID. Les médianes sont par époque. wait couvre uniquement la jonction du lot. job_map et job_window mesurent les intersections de la durée du travail GPU côté hôte (lectures comprises) avec le mappage puis la fenêtre kick → join. submit_window commence avant acquire et finit après lecture bloquante. Ces intervalles ne prouvent pas la simultanéité matérielle. Un mappage externe au kick n’est pas chronométré par job_map. Contrôler séparément les logits entre les deux exécutions, les routes et les poids sur 40 couches avant toute activation par défaut.

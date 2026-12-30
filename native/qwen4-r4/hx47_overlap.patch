@@ -1,0 +1,358 @@
+--- a/src/hx47.hpp
++++ b/src/hx47.hpp
+@@ -6,6 +6,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <future>
++#include <thread>
++#include <condition_variable>
+ #include <mutex>
+ #include <memory>
+ #include <string>
+@@ -142,12 +144,64 @@
+     }
+ };
+ // One future per graph epoch. Two consecutive GPU pairs share the same slab.
++// Set before graph construction. Never change a live graph's input contract.
++inline bool pipeline(){
++    static const bool enabled=[](){
++        const auto *v=std::getenv("HEXORA_HX47_PIPELINE");
++        return mode()==2 && v && !std::strcmp(v,"1");
++    }();
++    return enabled;
++}
++class BatchWorker {
++    using Task=std::packaged_task<std::vector<Result>()>;
++    std::mutex mutex;
++    std::condition_variable wake;
++    Task next;
++    bool stop=false;
++    std::thread thread;
++    void loop(){
++        for(;;){
++            Task task;
++            {
++                std::unique_lock<std::mutex> g(mutex);
++                wake.wait(g,[this]{return stop||next.valid();});
++                if(!next.valid())return;
++                task=std::move(next);
++            }
++            task(); // packaged_task propagates exceptions through the future
++        }
++    }
++public:
++    template<class F> std::future<std::vector<Result>> post(F run){
++        Task task(std::move(run));
++        auto future=task.get_future();
++        std::lock_guard<std::mutex> guard(mutex);
++        require(!stop&&!next.valid(),"HX47 worker busy");
++        if(!thread.joinable())thread=std::thread([this]{loop();});
++        next=std::move(task);
++        wake.notify_one();
++        return future;
++    }
++    ~BatchWorker(){
++        { std::lock_guard<std::mutex> g(mutex);stop=true; }
++        wake.notify_one();
++        if(thread.joinable())thread.join();
++    }
++};
+ struct BatchFlight {
+     std::mutex lock;
+     std::shared_ptr<Device> device;
+     uint64_t epoch=0;
+     std::vector<IDs> expected;
++    BatchWorker worker; // joins before the device is destroyed
+     std::future<std::vector<Result>> pending;
++    void drain(){
++        std::lock_guard<std::mutex> g(lock);
++        if(pending.valid()){
++            if(pending.wait_for(std::chrono::seconds(0))!=std::future_status::deferred)pending.wait();
++            pending={};
++        }
++    }
+     template<class F> void start(std::vector<Work> batch,int policy,F run){
+         std::lock_guard<std::mutex> g(lock);
+         require(!pending.valid() && (batch.size()==1||batch.size()==2),"invalid batch flight");
+@@ -159,12 +213,14 @@
+                 w.hidden==batch[0].hidden && w.offset==batch[0].offset,"inconsistent rows");
+             expected.push_back(w.ids);
+         }
+-        pending=std::async(policy==2?std::launch::async:std::launch::deferred,
+-           [work=std::move(batch),run]() {
+-                std::vector<Result> results;
+-                for(const auto &item:work)results.push_back(run(item));
+-                return results;
+-           });
++        auto task=[work=std::move(batch),run]() {
++            std::vector<Result> results;
++            results.reserve(work.size());
++            for(const auto &item:work)results.push_back(run(item));
++            return results;
++        };
++        if(policy==2 && pipeline())pending=worker.post(std::move(task));
++        else pending=std::async(policy==2?std::launch::async:std::launch::deferred,std::move(task));
+     }
+     std::vector<Result> join(const std::vector<IDs>&ids,uint64_t gen){
+         std::lock_guard<std::mutex> g(lock);
+--- a/src/hx45.cpp
++++ b/src/hx45.cpp
+@@ -311,7 +311,8 @@
+     using hx45::check;
+     std::lock_guard<std::mutex> guard(d.worker);
+     w.validate();
+-    d.failed=false;
++    require(!d.failed,"HX47 device quarantined");
++    d.failed=true; // a failed overwrite makes the old cache metadata unreliable
+     Result r;r.t0=us();
+     if(!d.job)d.init(w);
+     require(d.path==w.path&&d.width==w.x.size()&&d.hidden==w.hidden,"model changed");
+@@ -341,7 +342,7 @@
+         j.launch(d.gate2,d.hidden*2,d.slab,w.offset[0],w.offset[1],d.width,d.hidden,d.in,d.act,base0,base1);
+         j.launch(d.down2,d.width*2,d.slab,w.offset[2],d.hidden,d.width,d.act,d.out,base0,base1);
+     }catch(...){j.give_back();throw;}
+-    j.give_back();
++    require(j.give_back(),"HX47 GPU release failed");
+     check(a.clEnqueueReadBuffer(a.q,d.out,CL_TRUE,0,d.width*8,r.pair.data(),0,nullptr,nullptr));
+     r.finish=us();
+     for(float v:r.pair)require(std::isfinite(v),"nonfinite GPU");
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -8319,88 +8319,131 @@
+     }
+     moe_log("HX47 graph layer=0 policy=%d split=6+2 rows=%lld",hx47::mode(),(long long)rows);
+     auto* six=ggml_cont(ctx,ggml_view_2d(ctx,logical,6,rows,logical->nb[1],0));
+-    // Keep the original CPU slot manager and its demand transaction. Only 6 IDs enter it.
+-    auto* mapped=build_slot_ids_tensor(ctx,six,layer,false);
++    // For mix62 only: run the existing map callback inside the kick. Never drop a
++    // pending predictor dependency or create a new scheduler evaluation callback.
++    if(hx47::pipeline() && pimpl->lookahead_pending)return nullptr;
++    auto* mapped=hx47::pipeline()?six:build_slot_ids_tensor(ctx,six,layer,false);
+     ggml_tensor* args[]={mapped,logical,x};
+     auto op=[](ggml_tensor*dst,int ith,int,void*raw){
+         if(ith)return;
+         auto&u=*static_cast<impl::map_userdata*>(raw);
+         auto&p=*u.runtime->pimpl;
++        auto clear_slots=[&](){std::memset(dst->data,0xff,ggml_nbytes(dst));};
+         const int n=int(dst->ne[1]);
+         if(!ggml_is_contiguous(dst->src[0]) || ggml_nbytes(dst->src[0])!=ggml_nbytes(dst)){
+-            p.record_step_error(u.layer,"HX47 mapping shape");return;
+-        }
+-        std::memmove(dst->data,dst->src[0]->data,ggml_nbytes(dst));
+-        if(p.has_step_error())return;
++            clear_slots();p.record_step_error(u.layer,"HX47 mapping shape");return;
++        }
++        auto&f=p.hx47_job;
++        const bool fused=hx47::pipeline();
++        const bool early=fused && p.was_window.load() && !p.stage2_step_active &&
++                         u.layer==p.first_moe_layer;
++        const auto begin=hx47::us();
++        int64_t map_start=0,map_end=0;
++        auto map=[&](){
++            map_start=hx47::us();
++            llama_moe_slot_runtime::map_custom(dst,dst->src[0],0,1,raw);
++            map_end=hx47::us();
++        };
+         try{
+-            std::vector<hx47::Work> batch(n);
+-            for(int row=0;row<n;row++){
+-                auto &w=batch[row];w.ids=hx47_read_ids(dst->src[1],row);w.epoch=p.graph_epoch;
+-                auto*x=dst->src[2];auto*data=(const float*)x->data+row*x->ne[0];
+-                w.x.assign(data,data+x->ne[0]);w.hidden=1048576u/unsigned(w.x.size());
+-                const size_t il=size_t(u.layer);
+-                auto&st=p.layers.at(il);
+-                {
+-                    std::unique_lock<std::mutex> resize(p.resize_mutex,std::try_to_lock);
+-                    std::unique_lock<std::recursive_mutex> pool(p.chunk_pool_mutex,std::try_to_lock);
+-                    std::unique_lock<std::mutex> lock(st.mutex,std::try_to_lock);
+-                    hx47::require(resize&&pool&&lock,"HX47 busy");
+-                    hx47::require(st.dec_tiled.stride==hx47::R&&!st.shared_binding_base&&!st.slab_released&&
+-                                  p.was_window.load()&&!p.k8_view_live(il)&&!p.global_slots&&!p.direct_buft&&
+-                                  !p.lookahead.enabled&&!p.prefetch_slots&&!p.pf_shared_routes_active,"HX47 state changed");
+-                    w.path=st.dec_tiled.path;
+-                    for(int i=0;i<2;i++){
+-                        int pos=st.expert_to_pos.at(w.ids[6+i]);
+-                        hx47::require(pos>=0&&pos<256,"HX47 position");
+-                        w.pos[i]=pos;
+-                        if(auto idx=st.dec_tiled.index){
+-                            hx47::require(idx->materialized.empty()||idx->materialized.at(pos),"HX47 sparse");
+-                            w.indexed=true;w.crc[i]=idx->checksums.at(pos);
++            if(fused){
++                hx47::require(hx47::mode()==2,"HX47 mode changed");
++                if(!early)map();
++            }else{
++                std::memmove(dst->data,dst->src[0]->data,ggml_nbytes(dst));
++            }
++            if(p.has_step_error()){clear_slots();return;}
++            const uint64_t epoch=p.graph_epoch+(early?1u:0u);
++            auto prepare=[&](bool mapped_slots){
++                std::vector<hx47::Work> batch(n);
++                for(int row=0;row<n;row++){
++                    auto &w=batch[row];w.ids=hx47_read_ids(dst->src[1],row);w.epoch=epoch;
++                    auto*x=dst->src[2];auto*data=(const float*)x->data+row*x->ne[0];
++                    w.x.assign(data,data+x->ne[0]);w.hidden=1048576u/unsigned(w.x.size());
++                    const size_t il=size_t(u.layer);
++                    auto&st=p.layers.at(il);
++                    {
++                        std::unique_lock<std::mutex> resize(p.resize_mutex,std::try_to_lock);
++                        std::unique_lock<std::recursive_mutex> pool(p.chunk_pool_mutex,std::try_to_lock);
++                        std::unique_lock<std::mutex> lock(st.mutex,std::try_to_lock);
++                        hx47::require(resize&&pool&&lock,"HX47 busy");
++                        hx47::require(st.dec_tiled.stride==hx47::R&&!st.shared_binding_base&&!st.slab_released&&
++                                      p.was_window.load()&&!p.k8_view_live(il)&&!p.global_slots&&!p.direct_buft&&
++                                      !p.lookahead.enabled&&!p.prefetch_slots&&!p.pf_shared_routes_active,"HX47 state changed");
++                        w.path=st.dec_tiled.path;
++                        for(int i=0;i<2;i++){
++                            int pos=st.expert_to_pos.at(w.ids[6+i]);
++                            hx47::require(pos>=0&&pos<256,"HX47 position");
++                            w.pos[i]=pos;
++                            if(auto idx=st.dec_tiled.index){
++                                hx47::require(idx->materialized.empty()||idx->materialized.at(pos),"HX47 sparse");
++                                w.indexed=true;w.crc[i]=idx->checksums.at(pos);
++                            }
++                        }
++                        std::array<int,6> slots{};
++                        if(mapped_slots)for(int r=0;r<6;r++){
++                            int32_t s=0;
++                            std::memcpy(&s,(const char*)dst->data+row*dst->nb[1]+r*dst->nb[0],4);
++                            slots[r]=s;
++                            auto id=w.ids[r];
++                            hx47::require(s>=0&&s<st.window_width&&st.window_slot_backed(s)&&
++                                std::find(slots.begin(),slots.begin()+r,s)==slots.begin()+r&&
++                                (st.manager?st.manager->resident_slot(id)==s:
++                                 (st.expert_to_slot.at(id)==s&&st.slot_to_expert.at(s)==id)),"HX47 stale slot");
++                        }
++                        for(unsigned i=0;i<3;i++){
++                            auto idx=st.dec_pack_order.at(i);int fam=st.dec_bind_fams.at(idx);
++                            hx47::require(fam>=1&&fam<=3&&st.dec_bindings.at(idx).tiled_bytes==hx47::M,"HX47 family");
++                            w.offset[fam-1]=i*hx47::M;
++                            auto *peers=p.k8_peers_live(il,fam);
++                            hx47::require(peers&&!peers->empty()&&peers->at(0),"HX47 peers");
++                            auto per=peers->at(0)->ne[2];hx47::require(per>0&&per<=256,"HX47 width");
++                            if(mapped_slots)for(auto s:slots)hx47::require(s>=0&&size_t(s)/(size_t)per<peers->size()&&peers->at(s/per)!=nullptr,"HX47 absent backing");
++                            // SLAB_N can describe the entire group. Check ALL live peers.
++                            for(auto*t:*peers)if(t){
++                                hx47::require(t->buffer&&t->data&&t->ne[2]==per&&t->type==GGML_TYPE_Q4_0&&
++                                    t->ne[0]==int64_t(fam==3?w.hidden:w.x.size())&&
++                                    t->ne[1]==int64_t(fam==3?w.x.size():w.hidden),"HX47 HTP shape");
++                                auto dev=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++                                auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
++                                hx47::require(reg!=nullptr,"HX47 HTP registry");
++                                auto fn=reinterpret_cast<int(*)(ggml_backend_buffer_t)>(
++                                    ggml_backend_reg_get_proc_address(reg,"ggml_backend_chunk_fd"));
++                                hx47::require(fn!=nullptr,"HX47 chunk_fd");
++                                w.htp.push_back(hx47::identify(fn(t->buffer)));
++                            }
+                         }
+                     }
+-                    std::array<int,6> slots{};
+-                    for(int r=0;r<6;r++){
+-                        int32_t s=0;
+-                        std::memcpy(&s,(const char*)dst->data+row*dst->nb[1]+r*dst->nb[0],4);
+-                        slots[r]=s;
+-                        auto id=w.ids[r];
+-                        hx47::require(s>=0&&s<st.window_width&&st.window_slot_backed(s)&&
+-                            std::find(slots.begin(),slots.begin()+r,s)==slots.begin()+r&&
+-                            (st.manager?st.manager->resident_slot(id)==s:
+-                             (st.expert_to_slot.at(id)==s&&st.slot_to_expert.at(s)==id)),"HX47 stale slot");
+-                    }
+-                    for(unsigned i=0;i<3;i++){
+-                        auto idx=st.dec_pack_order.at(i);int fam=st.dec_bind_fams.at(idx);
+-                        hx47::require(fam>=1&&fam<=3&&st.dec_bindings.at(idx).tiled_bytes==hx47::M,"HX47 family");
+-                        w.offset[fam-1]=i*hx47::M;
+-                        auto *peers=p.k8_peers_live(il,fam);
+-                        hx47::require(peers&&!peers->empty()&&peers->at(0),"HX47 peers");
+-                        auto per=peers->at(0)->ne[2];hx47::require(per>0&&per<=256,"HX47 width");
+-                        for(auto s:slots)hx47::require(s>=0&&size_t(s)/(size_t)per<peers->size()&&peers->at(s/per)!=nullptr,"HX47 absent backing");
+-                        // SLAB_N can describe the entire group. Check ALL live peers.
+-                        for(auto*t:*peers)if(t){
+-                            hx47::require(t->buffer&&t->data&&t->ne[2]==per&&t->type==GGML_TYPE_Q4_0&&
+-                                t->ne[0]==int64_t(fam==3?w.hidden:w.x.size())&&
+-                                t->ne[1]==int64_t(fam==3?w.x.size():w.hidden),"HX47 HTP shape");
+-                            auto dev=ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+-                            auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+-                            hx47::require(reg!=nullptr,"HX47 HTP registry");
+-                            auto fn=reinterpret_cast<int(*)(ggml_backend_buffer_t)>(
+-                                ggml_backend_reg_get_proc_address(reg,"ggml_backend_chunk_fd"));
+-                            hx47::require(fn!=nullptr,"HX47 chunk_fd");
+-                            w.htp.push_back(hx47::identify(fn(t->buffer)));
+-                        }
+-                    }
+-                }
+-            }
+-            hx_r4::Sample(dst->src[1]).emit(p.graph_epoch,u.layer,dst,6);
+-            auto&f=p.hx47_job;
++                }
++                return batch;
++            };
++            auto batch=prepare(!early);
+             if(!f.device)f.device=hx47::create();
+             auto d=f.device;
+-            f.start(std::move(batch),hx47::mode(),[d](const hx47::Work &w){return hx47::calculate(*d,w);});
+-            moe_log("HX47 kick epoch=%llu htp_window_start_us=%lld", (unsigned long long)p.graph_epoch,(long long)hx47::us());
+-        }catch(const std::exception&e){p.record_step_error(u.layer,e.what());}
+-        catch(...){p.record_step_error(u.layer,"HX47 kick");}
++            const auto posted=hx47::us();
++            auto run=[d](const hx47::Work &w){return hx47::calculate(*d,w);};
++            if(early){
++                // Owned copies only. No tensor, mapping lock or pointer crosses threads.
++                f.start(batch,2,run);
++                map();
++                if(p.has_step_error()){f.drain();clear_slots();return;}
++                hx47::require(p.graph_epoch==epoch,"HX47 map epoch changed");
++                const auto actual=prepare(true);
++                for(size_t i=0;i<batch.size();++i){
++                    const auto &a=batch[i],&b=actual[i];
++                    hx47::require(a.ids==b.ids && a.pos==b.pos && a.path==b.path &&
++                        a.offset==b.offset && a.indexed==b.indexed && a.crc==b.crc &&
++                        a.htp==b.htp && a.hidden==b.hidden && a.x.size()==b.x.size() &&
++                        !std::memcmp(a.x.data(),b.x.data(),a.x.size()*sizeof(float)),
++                        "HX47 changed mapping during dispatch");
++                }
++            }else f.start(std::move(batch),hx47::mode(),run);
++            hx_r4::Sample(dst->src[1]).emit(p.graph_epoch,u.layer,dst,6);
++            const auto ready=hx47::us();
++            moe_log("HX47 kick epoch=%llu htp_window_start_us=%lld early=%d begin_us=%lld post_us=%lld map_begin_us=%lld map_end_us=%lld",
++                (unsigned long long)p.graph_epoch,(long long)ready,int(early),(long long)begin,(long long)posted,
++                (long long)map_start,(long long)map_end);
++        }catch(const std::exception&e){f.drain();clear_slots();p.record_step_error(u.layer,e.what());}
++        catch(...){f.drain();clear_slots();p.record_step_error(u.layer,"HX47 kick");}
+     };
+     return ggml_custom_4d(ctx,GGML_TYPE_I32,6,rows,1,1,args,3,op,1,&pimpl->userdata.at(layer));
+ }
+@@ -8413,12 +8456,15 @@
+         auto&u=*static_cast<impl::map_userdata*>(raw);auto&p=*u.runtime->pimpl;
+         const auto join_us=hx47::us();
+         std::memset(dst->data,0,ggml_nbytes(dst));
+-        if(p.has_step_error())return;
++        if(p.has_step_error()){p.hx47_job.drain();return;}
+         try{
+             const int n=int(dst->ne[2]);
+             std::vector<hx47::IDs> ids;
+             for(int row=0;row<n;row++)ids.push_back(hx47_read_ids(dst->src[1],row));
++            const auto wait_begin=hx47::us();
+             auto batch=p.hx47_job.join(ids,p.graph_epoch);
++            const auto wait_end=hx47::us();
++            const auto blocked=wait_end-wait_begin;
+             const size_t width=dst->ne[0];
+             for(int row=0;row<n;row++){
+                 auto &result=batch[row];
+@@ -8428,13 +8474,13 @@
+                 moe_log("HX47 cache epoch=%llu capacity=%u slots=%u,%u hits=%u misses=%u evictions=%u bytes=%llu row=%d",
+                     (unsigned long long)p.graph_epoch,hx47::capacity,result.plan.slot[0],result.plan.slot[1],
+                     2-result.plan.misses,result.plan.misses,result.plan.evicted,(unsigned long long)result.bytes,row);
+-                moe_log("HX47 joined layer=0 epoch=%llu gpu_ids=%d,%d pread=%llu gpu_job_us=%lld submit_us=%lld complete_us=%lld htp_window_end_us=%lld wait_us=%lld row=%d rows=%d",
++                moe_log("HX47 joined layer=0 epoch=%llu gpu_ids=%d,%d pread=%llu gpu_job_us=%lld submit_us=%lld complete_us=%lld htp_window_end_us=%lld wait_us=%lld row=%d rows=%d worker_us=%lld",
+                     (unsigned long long)p.graph_epoch,ids[row][6],ids[row][7],(unsigned long long)result.bytes,
+                     (long long)(result.finish-result.t0),(long long)result.submit,(long long)result.finish,
+-                    (long long)join_us,(long long)(hx47::us()-join_us),row,n);
+-            }
+-        }catch(const std::exception&e){p.record_step_error(u.layer,e.what());}
+-        catch(...){p.record_step_error(u.layer,"HX47 join");}
++                    (long long)join_us,(long long)blocked,row,n,(long long)result.t0);
++            }
++        }catch(const std::exception&e){p.hx47_job.drain();p.record_step_error(u.layer,e.what());}
++        catch(...){p.hx47_job.drain();p.record_step_error(u.layer,"HX47 join");}
+     };
+     return ggml_custom_4d(ctx,GGML_TYPE_F32,h->ne[0],8,h->ne[2],1,args,2,op,1,&pimpl->userdata.at(layer));
+ }
