@@ -31,6 +31,13 @@ with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO(
             except TimeoutError:pass
             else:raise AssertionError()
             assert [x.args[0] for x in prop.call_args_list]==['0.30','0.75']
+    # Mesure reelle CPH2747 a 0.65 : pont 17.83, moteur 18.12 (N au lieu de N-1), 64 jetons.
+    real={'completion_tokens':64,'content_events':64,'ttft_ms':500,'total_ms':4034}
+    log='prompt eval time = 1.0 ms ( 34.50 tokens per second)\n eval time = 3532 ms / 64 tokens ( 18.12 tokens per second)\n'
+    with patch.object(sweep,'root_shell',return_value=log):
+        got=sweep.token_rates(real,sweep.parse_runtime_acceptance(0))
+    assert got=={'content_events':64,'token_tps':17.83,'server_tps':18.12}
+    assert sweep.token_rates({'ok':False},{'eval_tps_timing':[1.0,2.0]})=={'content_events':None,'token_tps':None,'server_tps':None}
     # Passage complet simule : "natif" retire la surcharge, et le seuil est lu dans le journal du demarrage,
     # que le moteur recree a chaque lancement (il peut etre plus court que le precedent).
     logs=['ancien journal bien plus long '*9+' p_min=0.90 ','- n_max=6, n_min=0, p_min=0.30\np_min_base=0.99']

@@ -137,6 +137,19 @@ def startup_chunk(old, new):
     return new[len(old):] if new.startswith(old) else new
 
 
+def token_rates(answer, server):
+    """Debit en jetons, a cote du compteur d'evenements du pont : (N-1) jetons entre premier et dernier."""
+    n, total, ttft = (answer.get(k) for k in ("completion_tokens", "total_ms", "ttft_ms"))
+    span = total - ttft if total is not None and ttft is not None else 0
+    timings = server.get("eval_tps_timing") or []
+    return {
+        "content_events": answer.get("content_events"),
+        "token_tps": round((n - 1) * 1000 / span, 2) if n and n > 1 and span > 0 else None,
+        # Compteur du moteur (N jetons, pas N-1). Plusieurs lignes : une autre requete s'est intercalee.
+        "server_tps": timings[0] if len(timings) == 1 else None,
+    }
+
+
 def p_min_values(chunk):
     seen = re.findall(r"HXQ40 .*?effective_p_min=([0-9.]+)", chunk)
     return sorted(set(seen or re.findall(r"\bp_min=([0-9]+(?:\.[0-9]+)?)", chunk)))
@@ -213,7 +226,9 @@ def main():
                 seen=p_min_values(startup_chunk(previous_log, runtime_log()))
                 prompts = []
                 for prompt, mt in PROMPTS:
+                    prompt_start = runtime_log_len()
                     o = complete(prompt, mt)
+                    rates = token_rates(o, parse_runtime_acceptance(prompt_start))
                     prompts.append({
                         "max_tokens": mt,
                         "ok": o.get("ok"),
@@ -224,6 +239,7 @@ def main():
                         "wall_ms": o.get("wall_ms"),
                         "text": (o.get("text") or "")[:60],
                         "error": o.get("error"),
+                        **rates,
                     })
                 rec["prompts"] = prompts
                 rec.update(parse_runtime_acceptance(before))
