@@ -1,4 +1,4 @@
-// Standalone, one process per fixed-prefix run. No server state or weight writes.
+﻿// Standalone, one process per fixed-prefix run. No server state or weight writes.
 #include "llama.h"
 #include <array>
 #include <chrono>
@@ -82,7 +82,7 @@ int main(int argc,char** argv) try {
     for(int id:ids)check(id<v,"token range");
 
     auto cp=llama_context_default_params();
-    cp.n_ctx=4096;cp.n_batch=cp.n_ubatch=width;
+    cp.n_ctx=16384;cp.n_batch=cp.n_ubatch=width;
     check(!cp.cb_eval,"unexpected scheduler callback");
     unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(m.get(),cp),llama_free);
     check(bool(ctx),"context");
@@ -99,16 +99,17 @@ int main(int argc,char** argv) try {
         auto start=Clock::now();
         check(llama_decode(ctx.get(),batch)==0,"decode");
         llama_synchronize(ctx.get());
-        auto us=chrono::duration_cast<chrono::microseconds>(Clock::now()-start).count();
         for(int j=0;j<n;j++){
             float* z=llama_get_logits_ith(ctx.get(),j);
             check(z,"missing logits");
             for(int k=0;k<v;k++)check(isfinite(z[k]),"logits");
             save(dir+"/"+to_string(i+j)+".z",z,v*4);
         }
+        auto us=chrono::duration_cast<chrono::microseconds>(Clock::now()-start).count();
         rusage ru{};check(!getrusage(RUSAGE_SELF,&ru),"rss");
         cout<<"HX4 "<<i<<" "<<n<<" "<<us<<" "<<ru.ru_maxrss<<endl;
     }
     ctx.reset();m.reset();llama_backend_free();
     return 0;
 }catch(const exception& e){cerr<<e.what()<<endl;return 1;}
+

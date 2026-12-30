@@ -1,4 +1,4 @@
-"""Separate Q4_0 probe, no HTP eval callback. Never launches the legacy probe ABI."""
+﻿"""Separate Q4_0 probe, no HTP eval callback. Never launches the legacy probe ABI."""
 from pathlib import Path
 import hashlib,sys,subprocess,json,os
 from routes import routes,compare,require
@@ -48,24 +48,42 @@ def main():
             logfile=folder/(arm+'.log')
             with logfile.open('x') as log:
                 subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True,env=env,timeout=3600)
-            rows,perf[arm]=routes(logfile.read_text(errors='replace').splitlines(),width,len(ids),mode,arm=='candidate')
+            rows,perf[arm]=routes(logfile.read_text(errors='replace').splitlines(),width,len(ids),mode,
+                                  arm=='candidate',slots_capacity=int(slots))
             if arm=='base':gold=rows
             else:compare(gold,rows)
-        changed=False
+        effect=0.0
         for j in range(len(ids)):
             z,c,r=[np.fromfile(folder/k/f'{j}.z',dtype='<f4').astype(float)[None,:] for k in ('base','candidate','restore')]
             require(all(x.size==v and np.isfinite(x).all() for x in (z,c,r)),'logits')
             require(np.array_equal(z,r),f'restore {j}')
-            changed |= bool(np.any(z!=c))
-            require(z.argmax()==c.argmax(),f'top1 {j}')
             lp=logp(z)
+            # Un dÃ©calage uniforme des logits ne constitue pas un effet mesurable.
+            effect=max(effect,float(np.max(np.abs(logp(c)-lp))))
+            require(z.argmax()==c.argmax(),f'top1 {j}')
             require((np.exp(lp)*(lp-logp(c))).sum()<=1e-4,f'KL {j}')
             if j+1<len(ids):require(gate(z,c,np.array([ids[j+1]])),f'protected {j}')
-        require(changed,'no measurable effect')
+        require(effect>1e-7,'no measurable effect')
         speed=lambda k:perf[k]['instrumented_tok_s']
         summary.append(dict(width=width,mode=mode,layers=40,measurements=perf,
+            effect_max_logp_delta=effect,
             candidate_pct=100*(speed('candidate')/speed('base')-1),
             restore_drift_pct=100*(speed('restore')/speed('base')-1)))
+    # Comparaison directe rows=1 contre rows=2 pour chaque bras et chaque token.
+    for j in range(len(ids)):
+        for arm in ('base','candidate','restore'):
+            a=np.fromfile(out/'1'/arm/f'{j}.z',dtype='<f4').astype(float)[None,:]
+            b=np.fromfile(out/'2'/arm/f'{j}.z',dtype='<f4').astype(float)[None,:]
+            require(a.size==v and b.size==v and np.isfinite(a).all() and np.isfinite(b).all(),'rows logits')
+            require(a.argmax()==b.argmax(),f'rows top1 {arm} {j}')
+            la,lb=logp(a),logp(b)
+            require((np.exp(la)*(la-lb)).sum()<=1e-4 and (np.exp(lb)*(lb-la)).sum()<=1e-4,
+                    f'rows divergence {arm} {j}')
+    # Les traces de logits complÃ¨tes ne sont conservÃ©es qu'en cas de divergence.
+    for width in (1,2):
+        for p in (out/str(width)).rglob('*.z'):
+            p.unlink()
     with (out/'profile-r4.json').open('x') as f:json.dump(summary,f,indent=2)
     print(json.dumps(summary,indent=2))
 if __name__=='__main__':main()
+

@@ -33,7 +33,7 @@ def slot(s):
     anchor='auto&f=p.hx47_job;'
     s=once(s,anchor,'hx_r4::Sample(dst->src[1]).emit(p.graph_epoch,u.layer,dst,6);\n            '+anchor)
     join='moe_log("HX47 cache epoch='
-    s=once(s,join, 'if (hx_r4::trace()) LLAMA_LOG_INFO("HXNS_GPU %llu %d %d %d %d %d %d\\n", (unsigned long long)p.graph_epoch,row,ids[row][6],ids[row][7],int(result.plan.slot[0]),int(result.plan.slot[1]),hx47::mode());\n                '+join)
+    s=once(s,join, 'if (hx_r4::trace()) LLAMA_LOG_INFO("HXNS_GPU %llu %d %d %d %d %d %d %d\\n", (unsigned long long)p.graph_epoch,row,ids[row][6],ids[row][7],int(result.plan.slot[0]),int(result.plan.slot[1]),hx47::mode(),int(hx47::capacity));\n                '+join)
     shadow='LLAMA_LOG_INFO("HX45 shadow layer=0 rank=7'
     s=once(s,shadow,'if (hx_r4::trace()) LLAMA_LOG_INFO("HXNS_SHADOW %llu %d %d %d\\n", (unsigned long long)p.graph_epoch,int(row),ids[7],slot);\n                '+shadow)
     return s

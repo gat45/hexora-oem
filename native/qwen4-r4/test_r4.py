@@ -9,6 +9,10 @@ m=added(moe).replace('        if (ok && hx_r4)', '        bool ok=load();\n     
 code=r"""
 #include <cassert>
 #include <cstdlib>
+#ifdef _WIN32
+static int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
+static int unsetenv(const char* n) { return _putenv_s(n, ""); }
+#endif
 #include <string>
 #include <vector>
 #include <cstdint>

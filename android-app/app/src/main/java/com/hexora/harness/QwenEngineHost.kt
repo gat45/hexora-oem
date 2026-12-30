@@ -633,27 +633,25 @@ object QwenEngineHost {
         return if (errs.isEmpty()) "compteurs réinitialisés" else "erreurs: ${errs.joinToString("; ")}"
     }
 
-    /** Active la trace de routage MoE (JSONL par couche/expert) et/ou la sonde TOP8 (logcat HX40). */
+    /** Active la trace de routage MoE (JSONL par couche/expert). La sonde TOP8 HX40 est neutralisee
+     *  cote natif (split de graphe interdit) et n'est plus annoncee comme active. */
     fun setHandoffTrace(context: Context, enable: Boolean, top8: Boolean = false): String {
         val dir = File(context.filesDir, "trace").apply { mkdirs() }
         val marker = File(dir, ".enabled")
         val topMarker = File(dir, ".top8")
         if (enable) marker.writeText("1") else marker.delete()
-        if (enable && top8) topMarker.writeText("1") else if (!enable || !top8) topMarker.delete()
-        if (enable && top8) {
-            return "traces actives : handoff JSONL + sonde HX40 TOP8 (logcat) pour le prochain chargement ; redemarrer l'app puis arreter le moteur via /qwen/stop"
+        topMarker.delete()
+        if (enable) {
+            return "trace de routage MoE activee : ecrite au dechargement (redemarrer l'app puis arreter le moteur via /qwen/stop pour vider le fichier) ; sonde HX40 TOP8 indisponible (split de graphe interdit)"
         }
-        return if (enable)
-            "trace de routage MoE activee : ecrite au dechargement (redemarrer l'app puis arreter le moteur via /qwen/stop pour vider le fichier)"
-        else "trace de routage MoE desactivee (prochain chargement)"
+        return "trace de routage MoE desactivee (prochain chargement)"
     }
 
     private fun configureTop8Trace(context: Context) {
         try {
-            val dir = File(context.filesDir, "trace").apply { mkdirs() }
-            val enabled = File(dir, ".top8").isFile
-            android.system.Os.setenv("HEXORA_TRACE_TOP8", if (enabled) "1" else "0", true)
-            if (enabled) Log.i(TAG, "HX40 TOP8 active (logcat)")
+            File(context.filesDir, "trace").mkdirs()
+            File(File(context.filesDir, "trace"), ".top8").delete()
+            android.system.Os.unsetenv("HEXORA_TRACE_TOP8")
         } catch (t: Throwable) {
             Log.w(TAG, "top8 trace config: ${t.message}")
         }
@@ -662,7 +660,12 @@ object QwenEngineHost {
     private fun configureHandoffTrace(context: Context) {
         try {
             val dir = File(context.filesDir, "trace").apply { mkdirs() }
-            if (!File(dir, ".enabled").isFile) return
+            if (!File(dir, ".enabled").isFile) {
+                android.system.Os.unsetenv("LLAMA_MOE_HANDOFF_TRACE")
+                android.system.Os.unsetenv("LLAMA_MOE_HANDOFF_TRACE_CAPACITY")
+                handoffTracePath = ""
+                return
+            }
             val f = File(dir, "handoff-${System.currentTimeMillis()}.jsonl")
             if (f.exists()) f.delete()
             android.system.Os.setenv("LLAMA_MOE_HANDOFF_TRACE", f.absolutePath, true)
