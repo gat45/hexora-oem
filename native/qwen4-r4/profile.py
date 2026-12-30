@@ -4,8 +4,10 @@ import hashlib,sys,subprocess,json,os
 from routes import routes,compare,require
 
 def main():
-    if len(sys.argv)!=9:sys.exit('profile.py HEXORA_ROOT PROBE_NS PACK R4 TOKENS NEW_OUT SLOTS shadow|serial62|mix62')
-    root,probe,pack,adapter,tokens,out,slots,mode=sys.argv[1:]
+    strict=sys.argv[-1]=='--htp-weights'
+    args=sys.argv[1:-1] if strict else sys.argv[1:]
+    if len(args)!=8:sys.exit('profile.py HEXORA_ROOT PROBE_NS PACK R4 TOKENS NEW_OUT SLOTS shadow|serial62|mix62 [--htp-weights]')
+    root,probe,pack,adapter,tokens,out,slots,mode=args
     require(mode in ('shadow','serial62','mix62'),'select one backend')
     os.umask(0o077)
     src=Path(root)/'runtime/qwen4_lora'
@@ -37,7 +39,12 @@ def main():
              HEXORA_HX45=mode,HEXORA_SLOT_ORACLE='1')
     for k in ('HEXORA_TRACE_TOP8','HEXORA_HX45_SKIP_WRITE','HEXORA_HX45_NO_EXEC','HEXORA_R4_PATH','HEXORA_R4_ACK','HEXORA_R4_CONTEXT'):
         env.pop(k,None)
+    env.pop('HEXORA_HTP_WEIGHTS',None)
+    if strict:
+        from htp_weights import capture
+        env['HEXORA_HTP_WEIGHTS']='1'
     summary=[]
+    reference=None
     for width in (1,2):
         folder=out/str(width)
         folder.mkdir()
@@ -48,8 +55,16 @@ def main():
             logfile=folder/(arm+'.log')
             with logfile.open('x') as log:
                 subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True,env=env,timeout=3600)
-            rows,perf[arm]=routes(logfile.read_text(errors='replace').splitlines(),width,len(ids),mode,
+            lines=logfile.read_text(errors='replace').splitlines()
+            rows,perf[arm]=routes(lines,width,len(ids),mode,
                                   arm=='candidate',slots_capacity=int(slots))
+            if strict:
+                weights=capture(lines,width,len(ids))
+                if reference is None:reference=(rows,weights)
+                compare(reference[0],rows)
+                for k,(a,b) in enumerate(zip(reference[1],weights)):
+                    require(a==b,f'HTP weights differ {arm} rows={width} token={k//40} layer={k%40}')
+                perf[arm].update(htp_weight_vectors=len(weights),htp_weight_sha256=hashlib.sha256(b''.join(weights)).hexdigest())
             if arm=='base':gold=rows
             else:compare(gold,rows)
         effect=0.0
@@ -58,14 +73,14 @@ def main():
             require(all(x.size==v and np.isfinite(x).all() for x in (z,c,r)),'logits')
             require(np.array_equal(z,r),f'restore {j}')
             lp=logp(z)
-            # Un dÃ©calage uniforme des logits ne constitue pas un effet mesurable.
+            # Un décalage uniforme des logits ne constitue pas un effet mesurable.
             effect=max(effect,float(np.max(np.abs(logp(c)-lp))))
             require(z.argmax()==c.argmax(),f'top1 {j}')
             require((np.exp(lp)*(lp-logp(c))).sum()<=1e-4,f'KL {j}')
             if j+1<len(ids):require(gate(z,c,np.array([ids[j+1]])),f'protected {j}')
         require(effect>1e-7,'no measurable effect')
         speed=lambda k:perf[k]['instrumented_tok_s']
-        summary.append(dict(width=width,mode=mode,layers=40,measurements=perf,
+        summary.append(dict(width=width,mode=mode,layers=40,htp_weights_verified=strict,measurements=perf,
             effect_max_logp_delta=effect,
             candidate_pct=100*(speed('candidate')/speed('base')-1),
             restore_drift_pct=100*(speed('restore')/speed('base')-1)))
@@ -79,10 +94,11 @@ def main():
             la,lb=logp(a),logp(b)
             require((np.exp(la)*(la-lb)).sum()<=1e-4 and (np.exp(lb)*(lb-la)).sum()<=1e-4,
                     f'rows divergence {arm} {j}')
-    # Les traces de logits complÃ¨tes ne sont conservÃ©es qu'en cas de divergence.
+    # Les traces de logits complètes ne sont conservées qu'en cas de divergence.
     for width in (1,2):
-        for p in (out/str(width)).rglob('*.z'):
-            p.unlink()
+        for arm in ('base','candidate','restore'):
+            for j in range(len(ids)):
+                (out/str(width)/arm/f'{j}.z').unlink()
     with (out/'profile-r4.json').open('x') as f:json.dump(summary,f,indent=2)
     print(json.dumps(summary,indent=2))
 if __name__=='__main__':main()
