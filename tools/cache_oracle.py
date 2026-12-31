@@ -852,6 +852,26 @@ def cmd_capture(args):
                 'HEXORA_HX52_TRACE=/data/user/0/' + PKG + '/' + hx52_rel]
         (out/'requested.json').write_text(json.dumps(env, indent=2))
 
+    hx53 = getattr(args, 'hx53', None)
+    clean = getattr(args, 'hx53_clean', False)
+    hx53_rel = None
+    if hx53 is not None:
+        require(type(hx53) is bool and case in ('C0','C1') and case.lower()==profile
+                and not args.persistent and hx52_table is None and (not hx53 or case=='C1'),
+                'HX53 requires cold C0 control or C1 and no HX52')
+        require(not any(x.startswith(('HEXORA_HX53','HEXORA_HX52')) for x in env),
+                'reserved experiment flags')
+        env.append('HEXORA_HX53=' + str(int(hx53)))
+        if clean:
+            env = [x for x in env if x.split('=',1)[0] not in
+                   ('HEXORA_WARM_PROFILE','HEXORA_ROUTE_TRACE','HEXORA_HX47_TRACE_FILE',
+                    'HEXORA_PAGER_TRACE','LLAMA_MOE_CHUNK_TRACE')]
+        elif hx53:
+            hx53_rel = 'files/hx53-' + uid + '.trace'
+            env.append('HEXORA_HX53_TRACE=/data/user/0/' + PKG + '/' + hx53_rel)
+        (out/'requested.json').write_text(json.dumps(env,indent=2))
+    require(not clean or hx53 is not None, 'clean capture reserved for HX53')
+
     def configuration(rel, data):
         backup = rel + '.hx47-' + uid
         status = app(f'set -e; test ! -L {rel}; test ! -e {backup}; '
@@ -917,9 +937,9 @@ def cmd_capture(args):
                 raw = urllib.request.urlopen(req, timeout=300).read()
                 resp = json.loads(raw.decode('utf-8', 'replace'))
                 time.sleep(0.5)
-                route_full = app('cat ' + route_rel)
-                log_full = app('cat ' + log_rel)
-                pager_full = app('cat ' + pager_rel)
+                route_full = b'' if clean else app('cat ' + route_rel)
+                log_full = b'' if clean else app('cat ' + log_rel)
+                pager_full = b'' if clean else app('cat ' + pager_rel)
                 route = route_full[prev_route:]
                 hxlog = log_full[prev_log:]
                 pager = pager_full[prev_pager:]
@@ -929,6 +949,8 @@ def cmd_capture(args):
                 base.with_suffix('.txt').write_bytes(route)
                 base.with_suffix('.hx47log').write_bytes(hxlog)
                 base.with_suffix('.pagerlog').write_bytes(pager)
+                if hx53_rel:
+                    (out/'hx53.trace').write_bytes(app('cat ' + hx53_rel))
                 if hx52_table is not None:
                     (out/'hx52.trace').write_bytes(app('cat ' + hx52_rel))
                 tokens = resp.get('tokens', [])
@@ -951,7 +973,8 @@ def cmd_capture(args):
                     (out/'qwen.log').write_text(log, encoding='utf-8')
                     require(resp['prompt'] == PROMPTS[pi], 'wrong prompt')
                     results[-1].update(validate_tokens(resp, args.n_predict))
-                    results[-1].update(audit(route.decode(), hxlog.decode(), pager.decode()))
+                    if not clean:
+                        results[-1].update(audit(route.decode(), hxlog.decode(), pager.decode()))
                     results[-1].update(pid=process, observed=active(case, log),
                                        protection=protection_evidence(case, log))
                 print(pi, 'tokens', len(tokens), 'tps', results[-1]['tps'],
@@ -993,6 +1016,8 @@ def cmd_capture(args):
         with contextlib.ExitStack() as cleanup:
             for rel in (route_rel, log_rel, pager_rel):
                 cleanup.callback(app, 'rm -f ' + rel)
+            if hx53_rel:
+                cleanup.callback(app, 'rm -f ' + hx53_rel)
             if hx52_table is not None:
                 cleanup.callback(app, 'rm -f ' + hx52_rel)
             for rel, st in saved:
