@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import os
 import sys
 from types import SimpleNamespace
 
@@ -14,8 +15,17 @@ import hx51 as host
 from hx51 import hx, need
 
 
+def _blood_exe(path):
+    import re as _re
+    if os.name != 'nt':
+        return [str(path.resolve())]
+    p = str(path.resolve())
+    if _re.match(r'^[A-Za-z]:\\', p):
+        p = '/mnt/' + p[0].lower() + '/' + p[3:].replace('\\', '/')
+    return ['wsl.exe', '--', p]
+
 def policy():
-    s = subprocess.check_output([str(HERE/'hx52')], text=True, timeout=5).strip()
+    s = subprocess.check_output(_blood_exe(HERE/'hx52'), text=True, timeout=5).strip()
     need(re.fullmatch('[012]{169}',s), 'bad Blood table')
     return s
 
@@ -83,12 +93,15 @@ def verify(folder, pi, table=None):
     if table is not None:
         need('HEXORA_HX52_TABLE='+table in env, 'policy provenance')
         need(all(f'{k}={v}' in env for k,v in GUARDED.items()),'bad graph settings')
-        expected=set()
+        rows=[]
         for line in base.with_suffix('.txt').read_text().splitlines():
             if line.startswith('RT2 '):
                 p=line.split()
-                if p[5]=='1' and int(p[3]) in (1,2):
-                    expected.add(tuple(map(int,p[1:4])))
+                rows.append((int(p[1]),int(p[2]),int(p[3]),p[5]))
+        complete={ep for ep,layer,r,w in rows if w=='1' and layer!=39}
+        # Exclude isolated layer-39 prefill-gating epochs (no 40-layer pass).
+        expected={(ep,layer,r) for ep,layer,r,w in rows
+                  if ep in complete and w=='1' and r in (1,2)}
         info['router']=audit((folder/'hx52.trace').read_text(),table,expected)
     else:
         host.evidence(0,native,base.with_suffix('.hx47log').read_text())

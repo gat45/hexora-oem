@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import os
 
 
 def need(ok, msg):
@@ -44,14 +45,28 @@ class Replay:
         self.rows.append(' '.join(map(str, row))+'\n')
 
     def check(self, exe):
-        proc = subprocess.run([str(exe.resolve())], input=''.join(self.rows),
-                              text=True, capture_output=True, timeout=120, check=True)
-        for line in proc.stdout.splitlines():
+        cmd = str(exe.resolve())
+        if os.name == 'nt':
+            import re as _re
+            if _re.match(r'^[A-Za-z]:\\', cmd):
+                cmd = '/mnt/' + cmd[0].lower() + '/' + cmd[3:].replace('\\', '/')
+            runcmd = ['wsl.exe', '--', cmd]
+        else:
+            runcmd = [cmd]
+        if os.name == 'nt':
+            proc = subprocess.run(runcmd, input=''.join(self.rows).encode('ascii'),
+                                  capture_output=True, timeout=120, check=True)
+            stdout = proc.stdout.decode('ascii', 'replace')
+        else:
+            proc = subprocess.run(runcmd, input=''.join(self.rows),
+                                  text=True, capture_output=True, timeout=120, check=True)
+            stdout = proc.stdout
+        for line in stdout.splitlines():
             if line.startswith('REVIEW '):
                 raise ValueError('Replay credit evidence required for '+self.labels[int(line.split()[1])-1])
             if line.startswith('FAIL '):
                 raise ValueError('Blood rejected '+self.labels[int(line.split()[1])-1])
-        need(proc.stdout.strip() == f'DONE {len(self.rows)}', 'incomplete Blood verdict')
+        need(stdout.strip() == f'DONE {len(self.rows)}', 'incomplete Blood verdict')
 
     def pager(self, path):
         ops = evictions = 0
