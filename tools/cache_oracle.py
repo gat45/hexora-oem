@@ -13,6 +13,7 @@ from pathlib import Path
 PKG = 'com.hexora.harness'
 ENV = 'files/debug_env.properties'
 RUNTIME = 'files/models/qwen4-35b-a3b-q40/models/runtime.json'
+RUNTIME_LOG = 'files/models/qwen4-35b-a3b-q40/models/runtime.log'
 PROMPTS = [
     'Compte de 1 a 20 en francais, separes par des virgules.',
     "Explique le cycle de l'eau en cinq phrases détaillées.",
@@ -842,14 +843,30 @@ def cmd_capture(args):
         (out/'requested.json').write_text(json.dumps(env, indent=2))
 
     hx52_table = getattr(args, 'hx52_table', None)
+    hx52_rel = None
     if hx52_table is not None:
         require(case == 'C0' and profile == 'c0' and not args.persistent,
                 'HX52 requires an isolated C0 run')
         require(re.fullmatch(r'[012]{169}', hx52_table), 'bad Blood policy')
         require(not any(item.startswith('HEXORA_HX52_') for item in env), 'reserved HX52 settings')
-        hx52_rel = 'files/hx52-' + uid + '.trace'
-        env += ['HEXORA_HX52_TABLE=' + hx52_table,
-                'HEXORA_HX52_TRACE=/data/user/0/' + PKG + '/' + hx52_rel]
+        env += ['HEXORA_HX52_TABLE=' + hx52_table]
+        if getattr(args, 'hx52_trace', True):
+            hx52_rel = 'files/hx52-' + uid + '.trace'
+            env += ['HEXORA_HX52_TRACE=/data/user/0/' + PKG + '/' + hx52_rel]
+        (out/'requested.json').write_text(json.dumps(env, indent=2))
+
+    hx54_rel = None
+    for item in env:
+        if item.startswith('HEXORA_HX54_TRACE='):
+            hx54_abs = item.split('=', 1)[1]
+            prefix = '/data/user/0/' + PKG + '/'
+            require(hx54_abs.startswith(prefix), 'bad HX54 trace path')
+            hx54_rel = hx54_abs[len(prefix):]
+            require(re.fullmatch(r'files/[A-Za-z0-9._-]+', hx54_rel), 'bad HX54 trace name')
+    if getattr(args, 'hx54_trace', False):
+        require(case is not None and hx54_rel is None, 'reserved HX54 trace')
+        hx54_rel = 'files/hx54-' + uid + '.trace'
+        env.append('HEXORA_HX54_TRACE=/data/user/0/' + PKG + '/' + hx54_rel)
         (out/'requested.json').write_text(json.dumps(env, indent=2))
 
     hx53 = getattr(args, 'hx53', None)
@@ -951,8 +968,15 @@ def cmd_capture(args):
                 base.with_suffix('.pagerlog').write_bytes(pager)
                 if hx53_rel:
                     (out/'hx53.trace').write_bytes(app('cat ' + hx53_rel))
-                if hx52_table is not None:
+                if hx52_rel is not None:
                     (out/'hx52.trace').write_bytes(app('cat ' + hx52_rel))
+                if hx54_rel is not None:
+                    (out/'hx54.trace').write_bytes(app('cat ' + hx54_rel))
+                if case:
+                    try:
+                        base.with_suffix('.runtimelog').write_bytes(app('cat ' + RUNTIME_LOG))
+                    except Exception:
+                        pass
                 tokens = resp.get('tokens', [])
                 t = resp.get('timings', {})
                 if not verified['done'] and not case:
@@ -1018,8 +1042,10 @@ def cmd_capture(args):
                 cleanup.callback(app, 'rm -f ' + rel)
             if hx53_rel:
                 cleanup.callback(app, 'rm -f ' + hx53_rel)
-            if hx52_table is not None:
+            if hx52_rel is not None:
                 cleanup.callback(app, 'rm -f ' + hx52_rel)
+            if hx54_rel is not None:
+                cleanup.callback(app, 'rm -f ' + hx54_rel)
             for rel, st in saved:
                 backup = rel + '.hx47-' + uid
                 cleanup.callback(app, f'mv -f {backup} {rel}' if st == 'saved'

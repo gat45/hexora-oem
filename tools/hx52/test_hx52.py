@@ -45,8 +45,10 @@ class Routing(unittest.TestCase):
             self.assertEqual(check.call_count,2)
 
     def test_control_only(self):
-        text=''.join(f'HX52 epoch=1 layer={i} rows=1 index=-1 choice=0 used=0 exact=1 window_us=5 collect_us=3 elapsed_us=8\n' for i in range(40))
+        text=''.join(f'HX52 epoch=1 layer={i} rows=1 index=-1 choice=0 used=0 exact=0 window_us=5 collect_us=3 elapsed_us=8\n' for i in range(40))
         self.assertEqual(h.audit(text,'0'*169)['used'],{0:40})
+        with self.assertRaises(ValueError):
+            h.audit(text.replace('exact=0','exact=1',1),'0'*169)
         with self.assertRaises(ValueError):
             h.audit(text.split('\n',1)[1],'0'*169)
 

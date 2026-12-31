@@ -58,9 +58,13 @@ def audit(text, table, expected=None):
         expected_index = -1 if c['visits']%8==0 else 13*bucket(1)+bucket(2)
         want = 0 if expected_index==-1 else int(table[expected_index])
         need(idx==expected_index and ch==want and ch not in c['blocked'], f'policy drift {key}')
-        need(exact in (0,1) and (ch or exact) and out==(ch if exact else 0),
-             f'unsafe substitution {key}')
-        if exact:
+        need(exact in (0,1) and out==(ch if exact else 0), f'unsafe substitution {key}')
+        if ch==0:
+            # HTP control is always measured, never a numeric substitution.
+            need(exact==0, f'control must not claim exact substitution {key}')
+            old=times[0]
+            times[0]=(3*old+max(1,dt)+2)//4 if old else max(1,dt)
+        elif exact:
             old=times[ch]
             times[ch]=(3*old+max(1,dt)+2)//4 if old else max(1,dt)
         else:
