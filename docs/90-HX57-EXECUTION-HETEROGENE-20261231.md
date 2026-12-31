@@ -330,6 +330,11 @@ Tests rejoués localement : **26/26 OK** (`python -B -m unittest discover -s too
   comme **oracle de référence** : sélection d'une répartition précalculée
   selon couche, experts résidents, fréquences, files d'attente et pression
   mémoire (éviter l'énumération 3^8 en boucle native).
+- **Prototype natif fait (2026-12-31)** : branche `codex/hx57-native-20261231`
+  (`I:\hexora\hexora-hx57\tools\hx57\native`), 64/64 partitions identiques à
+  l'oracle Python via table précalculée, fallback 64/64 exact, ~2,8 µs vs
+  ~2 008 µs ; détail `docs/96`. Reste : table issue de traces réelles,
+  prédiction inter-couches PR #7/#13, validation matérielle.
 - Compléter HX53 avec les mécanismes de **prédiction résiduelle** des
   PR [#7](https://github.com/gat45/hexora-npu-gpu/pull/7) (`router-residual.md`,
   projection du routeur suivant + correction, routes exactes conservées,
