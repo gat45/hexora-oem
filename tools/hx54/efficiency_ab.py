@@ -22,8 +22,16 @@ VARIANTS = {
                 "runtime": {"spec_io_adaptive": False, "draft_n_max": 6, "draft_p_min": 0.30}},
     "n6_p000": {"env": {"LLAMA_SPEC_IO_ADAPTIVE": "0", "LLAMA_SPEC_ADAPTIVE": "0", "HEXORA_DRAFT_P_MIN": "0.0"},
                 "runtime": {"spec_io_adaptive": False, "draft_n_max": 6, "draft_p_min": 0.0}},
-    "io_adapt_p065": {"env": {"LLAMA_SPEC_IO_ADAPTIVE": "1", "LLAMA_SPEC_ADAPTIVE": "1", "HEXORA_DRAFT_P_MIN": "0.65"},
+    "io_adapt_p065": {"env": {"LLAMA_SPEC_DEPTH_MODE": "io", "LLAMA_SPEC_FIXED_PLAN": "0", "LLAMA_SPEC_IO_ADAPTIVE": "1", "LLAMA_SPEC_ADAPTIVE": "1", "HEXORA_DRAFT_P_MIN": "0.65"},
                       "runtime": {"spec_io_adaptive": True, "draft_n_max": 6, "draft_p_min": 0.65}},
+}
+
+
+# Keep the historical matrix unchanged unless explicitly requested.
+DEFAULT_VARIANTS = ",".join(VARIANTS)
+VARIANTS["static658_p065"] = {
+    "env": {**VARIANTS["io_adapt_p065"]["env"], "LLAMA_SPEC_DEPTH_MODE": "auto"},
+    "runtime": dict(VARIANTS["io_adapt_p065"]["runtime"]),
 }
 
 
@@ -37,7 +45,7 @@ def main():
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--prompt-index", type=int, default=4)
     ap.add_argument("--no-warmup", action="store_true")
-    ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("--variants", default=DEFAULT_VARIANTS)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     token = Path(args.token_file).read_text().strip()

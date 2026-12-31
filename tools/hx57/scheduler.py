@@ -64,6 +64,7 @@ class HardwareState:
     chunk_budget: Optional[int] = None
     chunks_by_layer: Dict[int, int] = field(default_factory=dict)
     slots_per_chunk: int = 40
+    replay: Optional["MoeReplay"] = None
 
     def guard(self):
         if any(type(x) is not bool for x in (self.htp_available, self.gpu_available)):
@@ -112,6 +113,85 @@ class HardwareState:
     def gpu_allowed(self):
         self.guard()
         return self.gpu_available and self.thermal_status < 2 and self.gpu_busy < 0.90
+
+
+@dataclass(frozen=True)
+class MoeReplay:
+    """One immutable-by-contract layer snapshot. All times relative to layer start."""
+    rows: int
+    batch_rows: int
+    window: int
+    expert_bytes: int
+    window_max_rows: int = 8
+    split_mode: str = "off"  # cache_oracle C0 explicitly disables A/B
+    io_threads: int = 1
+    permits: int = 1
+    reserve: int = 0
+    shared_decode: bool = False
+    direct: bool = False
+    released: bool = False
+    stage2_ready: bool = False
+    lookahead: bool = False
+    # Name the actual graph arm, never invent a free 4/2/2 dispatch.
+    arm: str = "htp"
+    layout_ok: bool = False
+    all_layers: bool = False
+    plan_cached: bool = False
+    rpc_ms: float = 0.0
+    compile_ms: float = 0.0
+    # (slot -> (expert, generation)), for this layer only.
+    bindings: Dict[int, tuple] = field(default_factory=dict)
+    # In-flight reads already holding one lane/permit each: id -> (end_ms, bytes).
+    prefetch: Dict[int, tuple] = field(default_factory=dict)
+
+    def validate(self):
+        if not count(self.rows) or self.rows > count(self.batch_rows):
+            raise ValueError("invalid row geometry")
+        if not count(self.window, 256) or self.rows > count(self.window_max_rows):
+            raise StopCampaign("outside decode window")
+        for flag in (self.shared_decode, self.direct, self.released, self.stage2_ready,
+                     self.lookahead, self.layout_ok, self.all_layers, self.plan_cached):
+            if type(flag) is not bool:
+                raise ValueError("invalid graph flag")
+        count(self.reserve, self.window)
+        count(self.expert_bytes)
+        if not count(self.io_threads, 256) or not count(self.permits, 256):
+            raise StopCampaign("no I/O capacity")
+        if len(self.prefetch) > min(self.io_threads, self.permits):
+            raise StopCampaign("prefetch exceeds I/O budget")
+        number(self.rpc_ms)
+        number(self.compile_ms)
+        for eid, (end, size) in self.prefetch.items():
+            count(eid, 255)
+            number(end)
+            count(size)
+        if self.split_mode not in ("off", "auto", "on"):
+            raise ValueError("invalid decode split mode")
+        if self.arm not in ("htp", "cpu71", "cpu62", "gpu62"):
+            raise ValueError("unknown HX47 arm")
+
+    def split(self, backed):
+        # llama-moe-decode-split.h auto policy for a 256-expert model.
+        w = min(self.window, backed)
+        if (self.split_mode == "off" or self.direct or self.released or not 0 < w < 256 or
+                (self.rows == 1 and (self.shared_decode or
+                 (self.batch_rows == 1 and self.stage2_ready)))):
+            return False
+        if self.split_mode == "on":
+            return True
+        if w > self.reserve:
+            w -= self.reserve
+        return ((self.rows >= 2 and self.expert_bytes >= 1536 * 1024 and w <= 192)
+                or (self.expert_bytes >= 1152 * 1024 and w <= 128)
+                or w * 100 <= 256 * 40)
+
+    def route(self, layer):
+        if (not self.layout_ok or self.rows > 2 or self.shared_decode or self.reserve
+                or self.direct or self.released or self.lookahead or self.prefetch
+                or (layer and not (self.all_layers and self.arm == "gpu62"))):
+            return ("htp",) * 8
+        tail = {"htp": 0, "cpu71": 1, "cpu62": 2, "gpu62": 2}[self.arm]
+        return ("htp",) * (8-tail) + (self.arm[:3],) * tail
 
 
 @dataclass
@@ -198,6 +278,7 @@ class ExpertCost:
     slot: Optional[int] = None
     read_ms: Optional[float] = None
     expert_id: Optional[int] = None
+    generation: Optional[int] = None
     # Optional measured DDR traffic (including any staging) per backend.
     ddr_bytes: Dict[str, int] = field(default_factory=dict)
     # Optional fallback for kernels with a calibrated per-operation profile.
@@ -214,6 +295,10 @@ class Assignment:
     finish_ms: Dict[str, float]
     ddr_floor_ms: float
     dispatch_order: tuple
+    phases: tuple = ()
+    rpc_count: int = 0
+    prefetch_used: int = 0
+    prefetch_unused_bytes: int = 0
 
 
 class Scheduler:
@@ -236,6 +321,16 @@ class Scheduler:
         clocks = {"cpu": (hw.cpu_reference_mhz, hw.prime_freq_mhz),
                   "htp": (hw.htp_reference_mhz, hw.htp_freq_mhz),
                   "gpu": (hw.gpu_reference_mhz, hw.gpu_freq_mhz)}
+        spec = hw.replay
+        pending = {}
+        if spec:
+            spec.validate()
+            if len(experts) != 8 or layer not in hw.chunks_by_layer:
+                raise ValueError("replay requires top-8 and physical layer budget")
+            pending = dict(spec.prefetch)
+        depth = min(spec.io_threads, spec.permits) if spec else 1
+        lanes = [max(hw.io_ready_ms, t) for t, _ in pending.values()]
+        lanes += [hw.io_ready_ms] * (depth - len(lanes))
         io = hw.io_ready_ms
         reads = 0
         jobs = []
@@ -245,6 +340,14 @@ class Scheduler:
             raise ValueError("partial expert identities")
         for ex in experts:
             count(ex.bytes)
+            if spec:
+                count(ex.expert_id, 255)
+                if ex.slot is not None:
+                    binding = (ex.expert_id, count(ex.generation))
+                    if spec.bindings.get(ex.slot) != binding:
+                        raise StopCampaign("stale slot or mismatched expert")
+                elif ex.generation is not None:
+                    raise ValueError("generation without slot")
             if ((hw.chunk_budget is not None or hw.chunks_by_layer)
                     and "htp" in ex.hot_on and ex.slot is None):
                 raise ValueError("HTP cache hit without physical slot")
@@ -265,7 +368,15 @@ class Scheduler:
             if not set(ex.hot_on) <= set(DEVICES):
                 raise ValueError("unknown device")
             ready = 0.0
-            if not (resident or ex.resident):
+            if resident or ex.resident:
+                if spec and ex.expert_id in pending:
+                    raise StopCampaign("in-flight expert also marked resident")
+            elif ex.expert_id in pending:
+                ready, size = pending.pop(ex.expert_id)
+                if size != ex.bytes:
+                    raise StopCampaign("incomplete prefetch")
+                io = max(io, ready)
+            else:
                 if ex.read_ms is None:
                     if hw.ufs_gbs is None:
                         raise ValueError("cold expert needs read_ms or UFS bandwidth")
@@ -273,8 +384,10 @@ class Scheduler:
                 else:
                     duration = number(ex.read_ms)
                 reads += ex.bytes
-                io += duration
-                ready = io
+                lane = lanes.index(min(lanes))
+                ready = lanes[lane] + duration
+                lanes[lane] = ready
+                io = max(io, ready)
             choices = []
             for d in DEVICES:
                 if not devices[d]:
@@ -304,7 +417,17 @@ class Scheduler:
             if not choices:
                 raise StopCampaign(f"rank {ex.rank} has no eligible backend")
             jobs.append(choices)
-        return jobs, reads, io - hw.io_ready_ms
+        if spec:
+            # One graph per replay. Never compare a subset of a native arm
+            # with a full HTP execution. Fall back atomically before dispatch.
+            target = spec.route(layer)
+            selected = [[j for j in job if j[0] == d] for job, d in zip(jobs, target)]
+            if not all(selected):
+                selected = [[j for j in job if j[0] == "htp"] for job in jobs]
+            if not all(selected):
+                raise StopCampaign("incomplete HTP fallback")
+            jobs = selected
+        return jobs, reads, io - hw.io_ready_ms, pending
 
     @staticmethod
     def _timeline(plan, hw, cores):
@@ -334,11 +457,40 @@ class Scheduler:
         cores = hw.allowed_cpu_cores()
         experts = sorted(experts, key=lambda e: e.rank)
         check_ranks((e.rank for e in experts), self.expected_ranks)
-        jobs, reads, io = self._prepare(experts, hw, layer, cores, profile)
+        jobs, reads, io, pending = self._prepare(experts, hw, layer, cores, profile)
         # All choices for a rank share the same UFS dependency. Preserve
         # rank for ties and return assignments in logical rank order.
         order = tuple(sorted(range(len(jobs)), key=lambda r: jobs[r][0][1]))
-        key = (layer, phase, profile, hw.driver, hw.thermal_profile)
+        spec = hw.replay
+        phases, rpc = (), 0
+        if spec:
+            backed = hw.chunks_by_layer[layer] * hw.slots_per_chunk
+            if not backed or spec.released:
+                raise StopCampaign("decode layer not backed")
+            hits = tuple(r for r in order if not jobs[r][0][1])
+            misses = tuple(r for r in order if jobs[r][0][1])
+            # HX47 is a separate graph. Do not invent a second overlapping
+            # DSP split for a graph which already partitions the eight ranks.
+            htp_only = all(job[0][0] == "htp" for job in jobs)
+            if phase == "decode" and htp_only and hits and misses and spec.split(backed):
+                phases = (hits, misses)
+            else:
+                phases = (tuple(range(len(jobs))),)
+            order = tuple(r for group in phases for r in group)
+            for group in phases:
+                barrier = max(jobs[r][0][1] for r in group)
+                launch = True
+                for rank in group:
+                    d, _, work, size = jobs[rank][0]
+                    if d == "htp" and launch:
+                        work += spec.rpc_ms
+                        if not spec.plan_cached:
+                            work += spec.compile_ms
+                        rpc += 1
+                        launch = False
+                    jobs[rank] = [(d, barrier, work, size)]
+        key = (layer, phase, profile, hw.driver, hw.thermal_profile,
+               (spec.arm, spec.rows, spec.batch_rows) if spec else None)
         previous, dwell = self._history.get(key, (None, 0))
         best = old = None
         for plan in product(*jobs):
@@ -358,7 +510,9 @@ class Scheduler:
         elapsed, devices, finish, floor = best
         changed = devices != previous
         self._history[key] = (devices, 0 if changed else dwell + 1)
-        return Assignment(dict(enumerate(devices)), elapsed, changed, reads, io, finish, floor, order)
+        return Assignment(dict(enumerate(devices)), elapsed, changed, reads, io, finish, floor, order,
+                          phases, rpc, len(spec.prefetch)-len(pending) if spec else 0,
+                          sum(size for _, size in pending.values()))
 
     def margin_decision(self, margin):
         if (self.margin_tau is None or type(margin) not in (int, float) or not isfinite(margin)

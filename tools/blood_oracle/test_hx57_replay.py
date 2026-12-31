@@ -12,7 +12,7 @@ EXE = HERE / 'oracle'
 
 
 def decisions_for(thermal=0, gpu_busy=0.1, gpu_available=True):
-    hw = HardwareState(thermal_status=thermal, gpu_available=gpu_available,
+    hw = HardwareState(ufs_gbs=3.0, thermal_status=thermal, gpu_available=gpu_available,
                        gpu_busy=gpu_busy)
     exps = [ExpertCost(rank=r, bytes=1_000_000_000,
                        compute_ms={'htp': 10, 'gpu': 3, 'cpu': 6},

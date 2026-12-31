@@ -91,3 +91,63 @@ fixé. Elle serait trop coûteuse dans la boucle native. Avant activation,
 comparer à H0 puis H0 + HX53, vérifier les logits, les routes, les tokens
 après rollback et les intervalles réels sur les 40 couches. Mesurer ensuite
 sans instrumentation à température et résidence comparables.
+
+## Point de reprise unique · intégration MobiInfer
+
+| Responsabilité | Source à consulter |
+|---|---|
+| Ordre des travaux, suspensions, prérequis | [TODO 89](https://github.com/gat45/hexora-oem/blob/00370c89/docs/89-TODO-HX54-HX55-20261231.md) |
+| Plan matériel et critères H0–H5 | [Plan 90](https://github.com/gat45/hexora-oem/blob/b3af9ad5/docs/90-HX57-EXECUTION-HETEROGENE-20261231.md) |
+| Décisions hors ligne et comparaison des politiques | Ce dossier, dérivé de 249bcc6 |
+| Exécution réelle et contrôleur de profondeur | [Fork sur 464352ac](https://github.com/gat45/Mobiinfer-Fix/tree/codex/hx57-depth658-20261231) |
+| Portée du changement de profondeur | [PR 658](https://github.com/IPADS-SAI/Mobiinfer-Android/pull/658), adaptation du contrôleur au fork monolithique |
+
+Les branches de documentation, sécurité HX55-A, prélecture HX53 et simulation
+ne se remplacent pas. Ne pas construire une APK en supposant leur fusion.
+La seule comparaison de profondeur ajoutée est facultative.
+Dans tools/hx54/efficiency_ab.py, sélectionner explicitement les variantes
+io_adapt_p065 et static658_p065. Même profondeur maximale 6, même p_min
+0,65, plan fixe désactivé. La première force le mode temporel io, la seconde
+emploie le mode auto pour les requêtes greedy ou avec seed explicite.
+Vérifier le binaire chargé et les options effectives avant toute comparaison.
+La matrice par défaut n'ajoute pas de démarrage. La campagne P4 fixe HX54
+et la comparaison de débit sans instrumentation sont deux tests différents.
+
+### Contrat du rejeu MobiInfer
+
+HardwareState.replay absent conserve l'oracle exhaustif. Passer MoeReplay
+pour évaluer un graphe déterminé sur une couche et une ligne top-8.
+Les lignes du lot partagent une géométrie, pas un état simulé interligne.
+Ne pas additionner leurs estimations pour déduire une durée de lot.
+
+- 21–22 et 28. Lecteurs disponibles = minimum de io_threads et permits.
+  Chaque prélecture en vol occupe un lecteur jusqu'à son échéance.
+  Les entrées sont indexées par expert et limitées à la couche courante.
+  Un hit préchargé évite un second accès. Les octets non utilisés sur la
+  ligne ne sont pas forcément perdus pour les lignes suivantes.
+- 23–24 et 26. C0 fixe split_mode à off. En auto, utiliser le minimum
+  fenêtre physique/logique, les réserves, la taille et la largeur réelles.
+  shared_decode à une ligne, mapping direct et stage2_ready (si effectif
+  sur le binaire concerné) excluent A/B. A traite les hits, B attend les
+  lectures. Sans A/B, une barrière précède le graphe. Un bras HX47 mixte
+  ne reçoit jamais un second split spéculatif.
+- 25. Pour chaque slot, fournir bindings[slot] = (expert_id, génération)
+  et ExpertCost.generation. Un désaccord suspend la décision. Le producteur
+  reste responsable des fences et de la durée de vie du backing.
+- 27 et 30. Coût par phase HTP = rpc_ms + compile_ms si plan absent du
+  cache. Renseigner les temps mesurés. Aucun coût n'est inféré d'un compteur
+  d'occupation. Le cache réel et son invalidation restent gérés par le DSP.
+- 29. Bras restreints htp, cpu71, cpu62 et gpu62. layout_ok exige une
+  validation native préalable de la forme, des bindings et du pager.
+  Repli intégral HTP si un rang est indisponible. Le rejeu ne modifie
+  ni le routeur, ni les poids, ni le graphe du téléphone.
+- 31. Le mode statique relève du fork. Son activation ne constitue pas
+  une validation de précision. Conserver la référence HTP et arrêter au
+  premier écart de token, de route ou de valeur requise par l'oracle.
+
+Tester avec python -B -m unittest discover -s tools/hx57 -v.
+La validation de la politique et le rejeu de captures historiques ne remplacent
+pas le contrôle du nouveau binaire sur le OnePlus. Exiger une capture fraîche
+avec les cinq étapes sur 40 couches, les logits de référence et les tokens
+après rollback avant admission. Ne jamais présenter le temps Python comme
+une mesure du Snapdragon.
