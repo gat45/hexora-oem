@@ -283,18 +283,70 @@ rang d'expert → moteur et gain marginal.
 - Ne jamais publier 34 tok/s (P0 chaud) ni le débit HX54 instrumenté comme
   débit général.
 
-## 5bis. Prototype hors appareil
+## 5bis. Prototype hors appareil — état au commit `249bcc6`
 
-Prototype Python parqué dans `tools/hx57/` : `scheduler.py` +
-`test_scheduler.py` (5 tests OK) — modèle de coût deux termes, calibration
-EMA par backend, garde thermique/mémoire, split dynamique avec hystérésis et
-dwell time, garde de marge (`reference_recompute`), somme déterministe des
-partiels. Non raccordé au moteur ; constantes à recalibrer sur CPH2747.
+Branche `codex/hx57-cooperative-20261231`, commit **`249bcc6`** (après
+`1d0d25b` / `1ddad28`), worktree local `I:\hexora\hexora-hx57`.
+Tests rejoués localement : **26/26 OK** (`python -B -m unittest discover -s tools/hx57`).
+
+### Six problèmes corrigés (commit 249bcc6)
+| Problème | Correction |
+|---|---|
+| Expert chaud bloqué derrière une lecture UFS | priorité aux experts disponibles (`dispatch_order`, rangs prêts d'abord) |
+| DDR supposée disponible avant la fin des lectures | dépendances temporelles (borne DDR après disponibilité UFS) |
+| Calibration GPU réutilisée sur un autre profil | isolation modèle/driver/thermique/profil |
+| Mélange bande passante effective et indépendante | séparation des calibrations (bw effective vs bw indépendante) |
+| Transfert inter-moteurs supposé gratuit | coût explicite obligatoire `transfer_ms` pour moteur non mappé |
+| Métadonnées de résidence incomplètes | validation identités/rangs/slots physiques, budget/slots |
+
+### Gain démontré (simulation seulement)
+- Scénario synthétique 2 experts, dont 1 lecture UFS 10 ms :
+  - ancien scheduler **20 ms** → nouveau **11 ms** → **−45 %**.
+- **Uniquement ce scénario synthétique** ; aucune mesure appareil HTP/GPU/UFS
+  ni intégration native. Ne pas présenter comme gain CPH2747.
+- Le contrat de rejeu exige : 8 rangs exacts, `expected_ranks` pour petits cas
+  synthétiques, recalcul de référence si marge absente/non finie/≤ seuil,
+  snapshot immuable par frontière de couche, profil distinct par modèle/binaire/
+  largeur de lot/session, résidence issue des mappings/slots physiques validés
+  par le pager (jamais de la fenêtre logique 160), une lecture froide par
+  expert en ordre de rang sur file UFS commune, `read_bytes` = demande logique
+  seulement, files/barrières mesurées depuis traces (pas de conversion
+  d'occupation en délai fictif), pas de prédiction DVFS implicite.
+
+### Limites structurelles restantes (Red Team)
+| Priorité | Limitation |
+|---|---|
+| P0 | 6 561 partitions trop coûteuses pour intégration native directe |
+| P0 | pas de validation matérielle des synchronisations DMA |
+| P0 | pas de mesure réelle du recouvrement HTP/GPU/UFS |
+| P1 | bande passante LPDDR encore modélisée par une borne optimiste |
+| P1 | latence de changement de fréquence DVFS non prédite |
+| P1 | générations des buffers vérifiées par le producteur attendu, pas par le scheduler |
+| P1 | pas de prédiction inter-couches intégrée |
+| P1 | pas de gestion des lectures spéculatives inutiles |
+
+### Prochaine optimisation recommandée
+- Construire un **ordonnanceur natif rapide** prenant le prototype Python
+  comme **oracle de référence** : sélection d'une répartition précalculée
+  selon couche, experts résidents, fréquences, files d'attente et pression
+  mémoire (éviter l'énumération 3^8 en boucle native).
+- Compléter HX53 avec les mécanismes de **prédiction résiduelle** des
+  PR [#7](https://github.com/gat45/hexora-npu-gpu/pull/7) (`router-residual.md`,
+  projection du routeur suivant + correction, routes exactes conservées,
+  évaluer coût CPU/gaspillage) et
+  [#13](https://github.com/gat45/hexora-npu-gpu/pull/13)
+  (`async-prefill-review.md`, `lookahead.rs` consomme le résidu par couche,
+  lecture hôte bornée, fragmentation/prefill causal, résultats CPU variables ;
+  isoler les axes et vérifier le token suivant).
+- Avant activation : comparer H0 vs H0+HX53, vérifier logits/routes/tokens
+  après rollback et intervalles réels 40 couches, puis mesurer sans
+  instrumentation à température/résidence comparables.
 
 ## 6. Gouvernance et prochaine action
 
-**REVISE** : compléter/valider ce rapport avec les acquis `memoirMd` avant
-implémentation ; HX57 est la convergence Governor + STAIR + ORX + Tandem +
-HX53 + Hexora. Prochaine action : relire les 5 rapports historiques cités en
-section 0, mapper les composants Governor réutilisables dans Hexora, clôturer
-HX54, puis seulement H1 (HTP+CPU) avec mesure de gain réel et garde numérique.
+**REVISE** : HX57 converge Governor + STAIR + ORX + Tandem + HX53 + Hexora.
+Le prototype Python est validé (26/26) comme oracle hors ligne, avec 6
+correctifs et un gain synthétique 20→11 ms (-45 %) qui ne préjuge pas du
+CPH2747. Prochaine action : ordonnanceur natif rapide (répartition
+précalculée) + prédiction résiduelle PR #7/#13 pour HX53, puis clôture HX54,
+mesures H0/H1 avec garde numérique et recouvrement matériel mesuré.
