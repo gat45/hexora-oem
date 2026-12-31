@@ -14,7 +14,14 @@ import hx51 as host
 from hx51 import hx, need
 
 
-def events(text, lookups):
+def intervals_overlap(a,b,intervals):
+    total=0
+    for c,d in intervals:
+        lo=max(a,c); hi=min(b,d)
+        if hi>lo: total+=hi-lo
+    return total
+
+def events(text, lookups, htp_intervals=None):
     jobs={}
     for line in text.splitlines():
         code,e,l,x,start,end,size=line.split()
@@ -27,7 +34,8 @@ def events(text, lookups):
         job[code]=start,end,size
     need(jobs,'no HX53 offers on this input')
     stats=dict(offers=len(jobs),hits=0,read_bytes=0,used_bytes=0,errors=0,
-               before_demand_ns=0,read_ns=0,copy_ns=0,late=0,missing_demand=0)
+               before_demand_ns=0,read_ns=0,copy_ns=0,late=0,missing_demand=0,
+               overlap_ns=None if htp_intervals is None else 0, overlap_proven=htp_intervals is not None)
     for (e,l,x),j in jobs.items():
         q,_,size=j['Q']
         need(('R' in j)!=('E' in j),'missing or multiple completions')
@@ -40,6 +48,10 @@ def events(text, lookups):
             d=j['D'][0]
             need(d>=q,'bad demand timestamp')
             stats['before_demand_ns']+=max(0,min(d,b)-a)
+            if htp_intervals is not None:
+                # Only overlap with real HTP execution intervals is evidence;
+                # read time before demand alone is NOT HTP overlap.
+                stats['overlap_ns']+=intervals_overlap(a,b,htp_intervals.get((e,l),()))
             stats['late']+=int(b>d)
         else:
             stats['missing_demand']+=1
@@ -66,6 +78,8 @@ def verify(dest,pi,case,enabled,clean):
     requested=json.loads((dest/'requested.json').read_bytes())
     need('LLAMA_MOE_PREFILL_PROTECT_DECODE=0' in requested and
          'LLAMA_MOE_MERGE_READS=0' in requested and
+         'LLAMA_MOE_VERIFY_CRC=1' in requested and
+         'LLAMA_MOE_VERIFY_CRC_ONCE=0' in requested and
          all(f'{k}={v}' in requested for k,v in host.ENV[0].items()),'incompatible runtime')
     need(clean==('HEXORA_WARM_PROFILE=1' not in requested),'wrong probe configuration')
     data=dict(tps=valid['validated_tps'],predicted_ms=valid['timings']['predicted_ms'],
@@ -91,7 +105,7 @@ def capture(args,dest,pi,case,enabled,clean):
     before=host.sensors(args)
     need(0<=before[0]<3 and before[1]>=786432,'device guard')
     env=dict(host.ENV[0], LLAMA_MOE_MERGE_READS='0',LLAMA_MOE_PREFETCH_MAX_ROWS='8',
-             LLAMA_MOE_VERIFY_CRC='1')
+             LLAMA_MOE_VERIFY_CRC='1',LLAMA_MOE_VERIFY_CRC_ONCE='0')
     with contextlib.redirect_stdout(sys.stderr):
         hx.cmd_capture(SimpleNamespace(adb=args.adb,serial=args.serial,token_file=args.token_file,
             case=case,profile=case.lower(),n_predict=32,persistent=False,prompts=str(pi),

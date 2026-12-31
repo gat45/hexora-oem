@@ -20,6 +20,11 @@ class Test(unittest.TestCase):
     def test_trace(self):
         r=h.events(GOOD,{(1,4):[20]})
         self.assertEqual((r['hits'],r['used_bytes'],r['before_demand_ns']),(1,64,80))
+        self.assertFalse(r['overlap_proven'])
+        self.assertIsNone(r['overlap_ns'])
+        ov=h.events(GOOD,{(1,4):[20]},{(1,4):[(120,150)]})
+        self.assertEqual(ov['overlap_ns'],30)
+        self.assertEqual(h.intervals_overlap(110,190,[(120,150),(180,220)]),40)
         for bad in (GOOD+GOOD,GOOD.replace('190 64','190 32'),GOOD.replace('220','150'),
                     GOOD.split('R')[0]):
             with self.assertRaises(ValueError):
