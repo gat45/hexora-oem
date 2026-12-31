@@ -88,6 +88,16 @@ function sseEnd(res) {
  * Construit le harnais complet (backend + service du frontend) sans l'ecouter,
  * pour les tests et le demarrage.
  */
+export function oemState(key,s) {
+  if(key==='aicore') return {ok:s.state==='AVAILABLE' && s.code===3,
+    detail:'ML Kit · '+(s.state || 'État inconnu')+' · génération à vérifier'};
+  return {ok:s.directInferenceAvailable===true,
+    detail:'AI Unit '+(s.aiunitInstalled?'installée':'non détectée')+
+      ' · inférence directe '+(s.directInferenceAvailable?'disponible':'indisponible')+
+      ' · ColorOS Traduction '+(s.translateInstalled?'installé':'non détecté')+
+      ' · extraction '+(s.translationExtractionAvailable?'disponible':'non confirmée')};
+}
+
 export function createHarness(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || DEFAULT_DATA_DIR;
   const store = new JsonStore(dataDir);
@@ -227,7 +237,7 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
   if (method === 'GET' && pathname === '/api/engines') {
     const providers = loadProviders(store);
     const engines = [];
-    for (const key of ['qwen4', 'op15']) {
+    for (const key of ['qwen4', 'hexora', 'op15']) {
       const p = providers[key];
       const startedAt = Date.now();
       try {
@@ -264,7 +274,7 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
         const tel = await r.json();
         const gpuLabel = tel?.gpu?.label;
         const q = engines.find((e) => e.key === 'qwen4');
-        if (q && gpuLabel) q.detail = `${q.detail} — GPU: ${gpuLabel}`;
+        if (q && gpuLabel) q.detail = `${q.detail} — Configuration GPU (activité non vérifiée) : ${gpuLabel}`;
         if (q && Array.isArray(tel?.debug_env_warnings) && tel.debug_env_warnings.length) {
           q.detail += ` — ${tel.debug_env_warnings[0]}`;
         }
@@ -275,9 +285,9 @@ async function handleApi({ req, res, url, pathname, method, store, tools, agent,
       ['aiunit', 'AI Unit (com.oplus.aiunit)', '/aiunit/status'],
     ]) {
       try {
-        const r = await fetch(`${bridge}${bridgePath}`, { headers: bridgeH(), signal: AbortSignal.timeout(1200) });
-        const txt = (await r.text()).replace(/\s+/g, ' ').slice(0, 140);
-        engines.push({ key, label, kind: 'on-device', ok: r.ok, detail: r.ok ? `pont natif connecte — ${txt}` : `pont natif HTTP ${r.status}`, baseUrl: bridge });
+        const r = await fetch(bridge+bridgePath,{headers:bridgeH(),signal:AbortSignal.timeout(key==='aicore'?16500:2500)});
+        const status = r.ok ? await r.json() : {};
+        engines.push({key,label,kind:'on-device',baseUrl:bridge,...oemState(key,status)});
       } catch {
         engines.push({
           key, label, kind: 'on-device', ok: false, baseUrl: bridge,

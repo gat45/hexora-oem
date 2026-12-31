@@ -57,6 +57,23 @@
           </section>
 
           <!-- Outils -->
+          <section id="view-performance" class="view">
+            <div class="panel-scroll">
+              <h2>Performance · HX59</h2>
+              <p class="muted">Analyse locale de fichiers indépendants. Aucun envoi au serveur.</p>
+              <label>Réponse /completion (JSON)<input type="file" id="hx-response"></label>
+              <p id="hx-rate" role="status"></p>
+              <label>Trace résident ou oracle (HXT)<input type="file" id="hx-trace"></label>
+              <p id="hx-status" role="status"></p>
+              <div id="hx-result" hidden>
+                <select id="hx-frame" aria-label="Époque"></select>
+                <select id="hx-row" aria-label="Ligne"></select>
+                <p id="hx-stats"></p><p id="hx-times"></p>
+                <p>Numéro d’expert · G Adreno · ! écart · sans lettre HTP</p>
+                <table><thead><tr><th>Couche</th><th>R0</th><th>R1</th><th>R2</th><th>R3</th><th>R4</th><th>R5</th><th>R6</th><th>R7</th></tr></thead><tbody id="hx-grid"></tbody></table>
+              </div>
+            </div>
+          </section>
           <section id="view-tools" class="view">
             <div class="panel-scroll">
               <div class="panel-head">
@@ -223,7 +240,7 @@
               <div class="panel-head">
                 <div>
                   <h2>Écran du téléphone</h2>
-                  <p class="muted">Flux live (capture adb toutes les ~1,2 s) — même principe que Droidrun/Mobile MCP sans vision.</p>
+                  <p class="muted">Capture ADB toutes les 2,5 s en mode auto. Touchez l’image pour actualiser.</p>
                 </div>
                 <label class="muted"><input type="checkbox" id="mirror-auto" checked /> auto</label>
               </div>
@@ -318,6 +335,7 @@
             <nav class="nav">
               <div class="nav-label">Pilotage</div>
               <button class="nav-item tab active" data-view="chat"><span>💬</span> Chat</button>
+              <button class="nav-item tab" data-view="performance"><span>▥</span> Performances</button>
               <button class="nav-item tab" data-view="op15"><span>⚡</span> OP15</button>
               <button class="nav-item tab" data-view="screen"><span>📱</span> Écran du téléphone</button>
               <button class="nav-item tab" data-view="notes"><span>📝</span> Notes</button>

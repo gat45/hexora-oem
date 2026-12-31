@@ -1588,7 +1588,9 @@ export class ToolRegistry {
         const src = String(text || '');
         if (await this.bridgeUp('/aicore/status')) {
           const path = id === 'aicore_summarize' ? '/aicore/summarize' : id === 'aicore_proofread' ? '/aicore/proofread' : '/aicore/rewrite';
-          return bridgePost(path, { text: src });
+          const result = JSON.parse(await bridgePost(path, { text: src }, 80000));
+          if (result.state !== 'OK' || !result.text?.trim()) throw new Error('AICore sans résultat · '+(result.state || 'inconnu'));
+          return JSON.stringify(result);
         }
         return this.invokeToolkit('aicore_generate', { prompt: promptBuilder(src) });
       },
@@ -1622,17 +1624,16 @@ export class ToolRegistry {
 
     this.register({
       id: 'aiunit_translate',
-      description: 'Traduit un texte via AI Unit (pont natif) ou le moteur de traduction OEM ColorOS (OP15 Toolkit translate_text_oem).',
+      description: 'Demande une traduction ColorOS. Langues pilotées par le panneau OEM. Seul translated=true confirme un résultat. Le service peut utiliser Internet.',
       kind: 'aiunit',
       confirm: false,
       params: {
         text: { type: 'string', required: true },
-        from: { type: 'string', description: 'Langue source (optionnel)' },
-        to: { type: 'string', description: 'Langue cible (optionnel, ex: fr)' },
       },
       available: aiunitAvail,
       execute: async ({ text, from, to }) => {
-        if (await this.bridgeUp('/aiunit/status')) return bridgePost('/aiunit/translate', { text: String(text), from: from || undefined, to: to || undefined });
+        if (from || to) throw new Error('Choix des langues non pris en charge par le pont ColorOS.');
+        if (await this.bridgeUp('/aiunit/status')) return bridgePost('/aiunit/translate', { text: String(text) });
         if (!(await tkUsable())) throw new Error('AI Unit / traduction OEM indisponible (ni pont natif ni OP15 Toolkit)');
         const res = await this.invokeToolkit('translate_text_oem', { text: String(text) });
         const s = String(res ?? '').trim();

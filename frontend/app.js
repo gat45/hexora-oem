@@ -1,3 +1,4 @@
+import {setupProfiler} from './hx60.mjs';
 const $ = (s) => document.querySelector(s);
 
 // Jeton d'installation (injecté dans l'URL au chargement par MainActivity, mémorisé localement).
@@ -173,14 +174,18 @@ function addUserBubble(text, index = null, isLast = false, hasImage = false) {
 }
 
 function renderMetrics(node, m = {}) {
-  const fmt = (v, digits) => Number.isFinite(Number(v)) && Number(v) >= 0
+  const fmt = (v, digits) => v != null && Number.isFinite(Number(v)) && Number(v) >= 0
     ? Number(v).toLocaleString('fr-FR', { maximumFractionDigits: digits }) : '—';
   const parts = [
-    'Décodage ' + fmt(m.decode_tps, 2) + ' tok/s',
+    'Décodage natif ' + fmt(m.decode_tps, 2) + ' tok/s',
     'Préfill ' + fmt(m.prefill_tps, 2) + ' tok/s',
     'TTFT ' + fmt(m.ttft_ms, 0) + ' ms',
   ];
-  if (m.decode_tps == null && m.prefill_tps == null && m.ttft_ms == null) return null;
+  if (m.generated != null) parts.push(m.generated+' tokens moteur');
+  if (m.request_tps != null) parts.push('Requête modèle '+fmt(m.request_tps,2)+' tok/s');
+  if (m.draft != null) parts.push('DFlash '+fmt(m.accepted,0)+'/'+m.draft+' acceptés');
+  if (m.rollback != null) parts.push(fmt(m.rollback,0)+' lignes rejouées ou annulées');
+  if (m.decode_tps == null && m.prefill_tps == null && m.ttft_ms == null && parts.length===3) return null;
   const d = document.createElement('div');
   d.className = 'msg-metrics muted';
   d.textContent = parts.join(' · ');
@@ -700,7 +705,7 @@ function switchView(view) {
   state.view = view;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
-  $('#view-title').textContent = { chat: 'NEXUS', op15: 'OP15', notes: 'Notes', photo: 'Photo & retouche', tools: 'Outils', memory: 'Mémoire', automations: 'Automatisations', engines: 'Moteurs & IA', screen: 'Écran du téléphone' }[view] || view;
+  $('#view-title').textContent = { performance: 'Performances', chat: 'NEXUS', op15: 'OP15', notes: 'Notes', photo: 'Photo & retouche', tools: 'Outils', memory: 'Mémoire', automations: 'Automatisations', engines: 'Moteurs & IA', screen: 'Écran du téléphone' }[view] || view;
   if (view === 'screen') startMirror(); else stopMirror();
   if (view === 'op15') startOp15(); else stopOp15();
   if (view === 'notes') loadNotes().catch((e) => alert(e.message));
@@ -978,7 +983,7 @@ function renderOp15(d) {
 
   const memPct = mem.usedPercent || 0;
   const batPct = bat.level != null ? bat.level : 0;
-  const gpuPct = gpu.busyPercent != null ? gpu.busyPercent : (gpu.freqMhz && gpu.maxMhz ? Math.round((gpu.freqMhz / gpu.maxMhz) * 100) : null);
+  const gpuPct = gpu.busyPercent;
 
   const storage = (d.storage || []).map((s) => {
     const pct = Math.min(100, Math.max(0, Number(s.usedPercent) || 0));
@@ -1152,10 +1157,10 @@ function stopMirror() {
   mirrorBusy = false;
 }
 
-function refreshMirror() {
+function refreshMirror(manual=false) {
   if (state.view !== 'screen' || document.hidden || mirrorBusy) return;
   const auto = $('#mirror-auto');
-  if (auto && !auto.checked) return;
+  if (manual !== true && auto && !auto.checked) return;
   const img = $('#screen-mirror');
   if (!img) return;
   mirrorBusy = true;
@@ -1384,7 +1389,8 @@ function updateEnginePill() {
   const dot = $('#health-dot');
   if (!label || !dot) return;
   if (!sel) {
-    label.textContent = state.provider ? 'moteur…' : 'moteur';
+    label.textContent = state.providers?.[state.provider]?.label || 'État inconnu';
+    dot.className = 'dot';
     return;
   }
   const short = sel.key === 'qwen4' ? 'Qwen4' : sel.key === 'op15' ? 'OP15' : (sel.label || sel.key);
@@ -1738,6 +1744,7 @@ async function toggleMic() {
 }
 
 function init() {
+  setupProfiler();
   document.querySelectorAll('.tab').forEach((t) => {
     t.onclick = () => { switchView(t.dataset.view); closeDrawer(); };
   });
@@ -1774,7 +1781,7 @@ $('#models-refresh').onclick = () => loadModelsView().catch((e) => alert(e.messa
   updateSpeakBtn();
   $('#attach-btn').onclick = () => $('#file-input').click();
   const mirrorImg = $('#screen-mirror');
-  if (mirrorImg) mirrorImg.onclick = refreshMirror;
+  if (mirrorImg) mirrorImg.onclick = () => refreshMirror(true);
   const mirrorAuto = $('#mirror-auto');
   if (mirrorAuto) mirrorAuto.onchange = refreshMirror;
 
@@ -1973,7 +1980,7 @@ $('#models-refresh').onclick = () => loadModelsView().catch((e) => alert(e.messa
   Promise.all([loadHealth(), loadProviders(), loadSessions()]).then(() => loadEngines()).catch(() => {});
   setInterval(() => { loadHealth(); if (state.view === 'chat') loadEngines().catch(() => {}); }, 20000);
   const startView = new URLSearchParams(location.search).get('view');
-  if (startView && ['chat', 'op15', 'tools', 'memory', 'automations', 'engines', 'screen', 'notes', 'photo'].includes(startView)) switchView(startView);
+  if (startView && ['chat', 'performance', 'op15', 'tools', 'memory', 'automations', 'engines', 'screen', 'notes', 'photo'].includes(startView)) switchView(startView);
 }
 
 init();

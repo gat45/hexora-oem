@@ -263,6 +263,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
   let decodeTps = null;
   let prefillTps = null;
   let ttftMs = null;
+  const native = {};
   const streamStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const pos = (n) => (Number.isFinite(Number(n)) && Number(n) > 0 ? Number(n) : null);
 
@@ -310,6 +311,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
           }
           if (chunk.usage) usage = chunk.usage;
           const t = chunk.timings || {};
+          Object.assign(native,t);
           const d = pos(t.predicted_per_second ?? chunk.tokens_per_second);
           if (d !== null) { decodeTps = d; timingTps = d; }
           const p = pos(t.prompt_per_second) ?? (pos(t.prompt_n) && pos(t.prompt_ms) ? 1000 * pos(t.prompt_n) / pos(t.prompt_ms) : null);
@@ -318,7 +320,7 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
           const delta = chunk.choices?.[0]?.delta;
           if (!delta) continue;
           if (typeof delta.content === 'string' && delta.content) {
-            if (ttftMs === null && content === '' && delta.content.trim()) {
+            if (ttftMs === null && delta.content.trim()) {
               const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
               ttftMs = Math.round(now - streamStart);
             }
@@ -368,6 +370,9 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
     finishReason = json.choices?.[0]?.finish_reason || null;
     content = typeof message.content === 'string' ? message.content : '';
     usage = json.usage || null;
+    Object.assign(native,json.timings || {});
+    decodeTps=pos(native.predicted_per_second);
+    prefillTps=pos(native.prompt_per_second);
     if (json.timings?.predicted_per_second) timingTps = Number(json.timings.predicted_per_second);
     if (Array.isArray(message.tool_calls)) {
       nativeCalls = message.tool_calls
@@ -394,6 +399,10 @@ export async function complete(provider, messages, tools, onDelta = () => {}, op
   if (!tokensPerSecond && usage?.completion_tokens && durationMs > 0) {
     tokensPerSecond = usage.completion_tokens / (durationMs / 1000);
   }
+  const count = v => Number.isSafeInteger(v) && v>=0 ? v : null;
+  const generated = count(native.predicted_n) ?? count(usage?.completion_tokens);
   return { content, toolCalls, usage, durationMs, tokensPerSecond, finishReason, truncated,
-    metrics: { decode_tps: decodeTps, prefill_tps: prefillTps, ttft_ms: ttftMs } };
+    metrics: { decode_tps: decodeTps, prefill_tps: prefillTps, ttft_ms: ttftMs, generated,
+      request_tps: generated!=null && durationMs>0 ? generated*1000/durationMs : null,
+      draft:count(native.draft_n), accepted:count(native.draft_n_accepted), rollback:count(native.draft_rollback_rows) } };
 }

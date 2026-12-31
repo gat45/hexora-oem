@@ -337,3 +337,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .model-progress > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), #7c9dff); transition: width .3s ease; }
 .model-job .row-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 #models-storage-info { margin-bottom: 8px; }
+
+#view-performance .panel-scroll { min-width:0; overflow-wrap:anywhere; }
+#view-performance label { display:grid; gap:10px; padding:16px; margin-top:16px; background:#142036; border-radius:14px; color:#e4edf9; }
+#view-performance input { width:100%; min-width:0; }
+#hx-result select { max-width:48%; padding:10px; }
+#hx-result table { width:100%; font:12px monospace; border-spacing:2px; }
+#hx-result td { text-align:center; padding:7px 1px; background:#1b304a; color:white; border-radius:4px; }
+#hx-result .adreno { background:#085f58; color:#bcfff2; }
+#hx-result .diverged { background:#852442; color:#fff; }
+#hx-rate { color:#67e8cb; font-weight:600; }
