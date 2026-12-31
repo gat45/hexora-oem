@@ -73,10 +73,13 @@ class BridgeService : Service() {
     private val closer = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "hexora-bridge-deadline").apply { isDaemon = true }
     }
+    private val controlOps = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hexora-bridge-control").apply { isDaemon = true }
+    }
+    private val aiCoreLogLock = Any()
     private val generationLock = ReentrantLock()
     private val clients = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
     @Volatile private var backendThread: Thread? = null
-    @Volatile private var backendProcess: Process? = null
     private val suLock = ReentrantLock()
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -135,6 +138,26 @@ class BridgeService : Service() {
             try { rootAuthorized = rootExec("id -u", 5000).trim() == "0" } catch (_: Exception) { rootAuthorized = false }
         }, "hexora-root-probe").start()
         ensureBackend()
+        // A07 : superviseur backend (relance si Node meurt pendant que le service vit).
+        Thread({
+            var unhealthyStreak = 0
+            while (running && !closing.get()) {
+                try { Thread.sleep(10000L) } catch (_: InterruptedException) { break }
+                if (!running || closing.get()) break
+                val alive = backendProcessAlive()
+                val healthy = alive && backendHealthy()
+                if (healthy) {
+                    unhealthyStreak = 0
+                } else {
+                    unhealthyStreak++
+                    if (!alive || unhealthyStreak >= 3) {
+                        Log.w(TAG, "backend absent (pid vivant=$alive, echecs=$unhealthyStreak) : relance superviseur")
+                        unhealthyStreak = 0
+                        ensureBackend()
+                    }
+                }
+            }
+        }, "hexora-backend-supervisor").start()
         // F1 : ne jamais attendre la liaison IPC sur le fil principal (onCreate).
         lifecycleIO.execute {
             if (closing.get()) return@execute
@@ -157,12 +180,16 @@ class BridgeService : Service() {
         try { lifecycleIO.shutdownNow() } catch (_: Throwable) {}
         // Ne pas attendre ici : onDestroy est sur le thread principal (risque d'ANR).
         QwenProcessClient.requestStop()
-        try { backendProcess?.destroy() } catch (_: Exception) {}
-        backendProcess = null
-        runCatching {
-            val pid = File(filesDir, "backend/backend.pid").readText().trim().toIntOrNull()
-            if (pid != null && pid > 0) android.system.Os.kill(pid, 15)
-        }
+        // A12 : aucune lecture /proc ni kill bloquant sur le thread principal.
+        Thread({
+            runCatching {
+                val pid = File(filesDir, "backend/backend.pid").readText().trim().toIntOrNull()
+                if (pid != null && pid > 0) {
+                    if (isBackendPid(pid)) android.system.Os.kill(pid, 15)
+                    else Log.w(TAG, "backend pid $pid non confirme (cmdline/uid), pas de kill")
+                }
+            }
+        }, "hexora-bridge-teardown").apply { isDaemon = true }.start()
         try { tts?.shutdown() } catch (_: Exception) {}
         listener.close()
         synchronized(clients) {
@@ -171,6 +198,7 @@ class BridgeService : Service() {
         }
         workers.shutdownNow()
         longOps.shutdownNow()
+        controlOps.shutdownNow()
         closer.shutdownNow()
         super.onDestroy()
     }
@@ -231,7 +259,7 @@ class BridgeService : Service() {
     }
 
     private fun isLongRequest(method: String, path: String): Boolean = when (path) {
-        "/qwen/complete", "/qwen/stop", "/qwen/start", "/qwen/vision/ensure",
+        "/qwen/complete", "/qwen/start", "/qwen/vision/ensure",
         "/root/status", "/root/exec", "/root/write",
         "/ui/act", "/screen/frame", "/ocr", "/diag/sample",
         "/oem/listen", "/oem/speak", "/oem/boost", "/oem/overlay", "/oem/open_app",
@@ -313,7 +341,7 @@ class BridgeService : Service() {
                     suppliedToken = value
                 }
             }
-            if (suppliedToken != authToken) {
+            if (!java.security.MessageDigest.isEqual(suppliedToken.toByteArray(Charsets.UTF_8), authToken.toByteArray(Charsets.UTF_8))) {
                 sendStatusAndClose(socket, "401 Unauthorized", "token requis")
                 return
             }
@@ -325,7 +353,8 @@ class BridgeService : Service() {
             val body = String(bodyBytes, Charsets.UTF_8)
             val args = try { if (body.isBlank()) JSONObject() else JSONObject(body) } catch (_: Exception) { throw BridgeIO.ProtocolError(400) }
 
-            val long = isLongRequest(method, path)
+            val control = path == "/qwen/stop"
+            val long = isLongRequest(method, path) || control
             val totalDeadline = acceptedAt + if (long) LONG_DEADLINE_MS else SHORT_DEADLINE_MS
             val remaining = totalDeadline - SystemClock.elapsedRealtime()
             if (remaining <= 0) {
@@ -338,6 +367,16 @@ class BridgeService : Service() {
                     runCatching { QwenProcessClient.cancelGeneration(applicationContext) }
                 }
             }, remaining, TimeUnit.MILLISECONDS)
+            if (control) {
+                try {
+                    controlOps.execute { runOwned(socket, timer, totalDeadline, method, path, args) }
+                    transferred = true
+                } catch (e: RejectedExecutionException) {
+                    timer.cancel(false)
+                    sendStatusAndClose(socket, "503 Service Unavailable", "controle sature")
+                }
+                return
+            }
             if (long) {
                 try {
                     longOps.execute { runOwned(socket, timer, totalDeadline, method, path, args) }
@@ -701,6 +740,14 @@ class BridgeService : Service() {
                 .put("max_tokens", maxTokens)
                 .put("temperature", temperature)
                 .put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+            // A02 : n'envoyer la cle locale que si le processus :qwen confirme son API prete
+            // (donc possesseur effectif du port 8080 dans notre processus dedie).
+            val qwenStatus = QwenProcessClient.status(applicationContext)
+            val qwenState = qwenStatus.lineSequence().firstOrNull()?.trim() ?: ""
+            if (!qwenState.startsWith("prêt")) {
+                return JSONObject().put("ok", false)
+                    .put("error", "moteur Qwen non prêt: ${qwenState.take(160)}").toString()
+            }
             val c = java.net.URL("http://127.0.0.1:8080/v1/chat/completions").openConnection() as java.net.HttpURLConnection
             conn = c
             c.requestMethod = "POST"
@@ -709,7 +756,9 @@ class BridgeService : Service() {
             c.readTimeout = nowRem().coerceAtMost(180000L).toInt()
             c.setRequestProperty("Content-Type", "application/json")
             val qwenKey = QwenProcessClient.currentLocalApiKey(applicationContext)
-            if (qwenKey.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $qwenKey")
+            if (qwenKey.isEmpty()) return JSONObject().put("ok", false)
+                .put("error", "clé API locale Qwen indisponible").toString()
+            c.setRequestProperty("Authorization", "Bearer $qwenKey")
             val t0 = System.nanoTime()
             c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
@@ -822,26 +871,30 @@ class BridgeService : Service() {
 
     /** Journal local borne (50 essais) : metadonnees et resultat, jamais le prompt. */
     private fun recordAiCoreTrial(o: JSONObject) {
-        try {
-            val f = File(filesDir, "aicore_trials.jsonl")
-            f.appendText(o.toString() + "\n")
-            if (f.length() > 32768) {
-                val tail = f.readLines().takeLast(50)
-                f.writeText(tail.joinToString("\n") + "\n")
-            }
-        } catch (_: Exception) {}
+        synchronized(aiCoreLogLock) {
+            try {
+                val f = File(filesDir, "aicore_trials.jsonl")
+                f.appendText(o.toString() + "\n")
+                if (f.length() > 32768) {
+                    val tail = f.readLines().takeLast(50)
+                    f.writeText(tail.joinToString("\n") + "\n")
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun aiCoreTrials(): String {
         val arr = JSONArray()
-        try {
-            val f = File(filesDir, "aicore_trials.jsonl")
-            if (f.exists()) {
-                f.readLines().takeLast(50).forEach { line ->
-                    try { arr.put(JSONObject(line)) } catch (_: Exception) {}
+        synchronized(aiCoreLogLock) {
+            try {
+                val f = File(filesDir, "aicore_trials.jsonl")
+                if (f.exists()) {
+                    f.readLines().takeLast(50).forEach { line ->
+                        try { arr.put(JSONObject(line)) } catch (_: Exception) {}
+                    }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
         return arr.toString()
     }
 
@@ -1069,7 +1122,10 @@ class BridgeService : Service() {
 
     private fun oemClipboardGet(): String {
         val cm = getSystemService(ClipboardManager::class.java) ?: return "ClipboardManager indisponible"
-        val clip = cm.primaryClip ?: return "(presse-papiers vide)"
+        val clip = try { cm.primaryClip } catch (e: SecurityException) {
+            return "presse-papiers illisible : accès refusé (${e.javaClass.simpleName})"
+        } ?: return if (appImportance() <= 100) "(presse-papiers vide)"
+            else "presse-papiers illisible : l'application n'a pas le focus (restriction Android 10+)"
         val sb = StringBuilder()
         for (i in 0 until clip.itemCount) {
             val t = try { clip.getItemAt(i).coerceToText(this)?.toString() ?: "" } catch (_: Exception) { "" }
@@ -1486,16 +1542,38 @@ class BridgeService : Service() {
         for (c in children) copyAssetDir(if (assetPath.isEmpty()) c else "$assetPath/$c", File(dest, c))
     }
 
-    private fun httpOk(url: String): Boolean {
+    private fun httpOk(url: String, headers: Map<String, String> = emptyMap()): Boolean {
         var c: java.net.HttpURLConnection? = null
         return try {
             val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             c = conn
             conn.connectTimeout = 800
             conn.readTimeout = 800
+            for ((k, v) in headers) conn.setRequestProperty(k, v)
             conn.responseCode == 200
         } catch (_: Exception) { false }
         finally { try { c?.disconnect() } catch (_: Exception) {} }
+    }
+
+    private fun backendHealthy(): Boolean =
+        httpOk("http://127.0.0.1:4317/api/health", mapOf("Authorization" to "Bearer $authToken"))
+
+    private fun backendProcessAlive(): Boolean {
+        val pid = runCatching {
+            File(filesDir, "backend/backend.pid").readText().trim().toIntOrNull()
+        }.getOrNull() ?: return false
+        return pid > 0 && isBackendPid(pid)
+    }
+
+    private fun isBackendPid(pid: Int): Boolean {
+        return try {
+            val status = File("/proc/$pid/status").readText()
+            val uidLine = status.lineSequence().firstOrNull { it.startsWith("Uid:") }
+            val uid = uidLine?.split(Regex("\\s+"))?.getOrNull(1)?.toIntOrNull()
+            if (uid != android.os.Process.myUid()) return false
+            val cmd = String(File("/proc/$pid/cmdline").readBytes(), Charsets.UTF_8).replace('\u0000', ' ')
+            cmd.contains("libnode.so") && cmd.contains("server.mjs")
+        } catch (_: Exception) { false }
     }
 
     private fun ensureBackend() {
@@ -1511,10 +1589,13 @@ class BridgeService : Service() {
                     val nodelibsDir = File(runtimeDir, "nodelibs")
                     val dataDir = File(runtimeDir, "data").apply { mkdirs() }
                     copyAssetDir("harness", harnessDir)
-                    val marker = File(nodelibsDir, ".synced_v2")
-                    if (!marker.isFile) {
+                    val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+                    val libsStamp = "${pkgInfo.versionCode}:${pkgInfo.versionName}:${pkgInfo.lastUpdateTime}"
+                    val marker = File(nodelibsDir, ".synced")
+                    val synced = runCatching { marker.readText().trim() }.getOrDefault("")
+                    if (synced != libsStamp) {
                         copyAssetDir("nodelibs", nodelibsDir)
-                        runCatching { marker.writeText("ok") }
+                        runCatching { marker.writeText(libsStamp) }
                     }
                     // Migration unique des donnees de l'ancien runtime root (/data/local/tmp/hexora-runtime/data).
                     val oldData = File("/data/local/tmp/hexora-runtime/data")
@@ -1541,11 +1622,14 @@ class BridgeService : Service() {
                     val pidFile = File(runtimeDir, "backend.pid")
                     val oldPid = runCatching { pidFile.readText().trim().toIntOrNull() }.getOrNull()
                     runCatching {
+                        val killOld = if (oldPid != null && oldPid > 0)
+                            "if grep -qa 'libnode.so' /proc/$oldPid/cmdline 2>/dev/null && " +
+                            "grep -qa 'server.mjs' /proc/$oldPid/cmdline 2>/dev/null; then kill -9 $oldPid 2>/dev/null; fi; "
+                        else ""
                         rootExec("pkill -f \"[h]exora-runtime/harness/backend/src/server.mjs\" 2>/dev/null; " +
                             "pkill -f \"[l]ibnode.so ./server.mjs\" 2>/dev/null; " +
-                            (if (oldPid != null && oldPid > 0) "kill -9 $oldPid 2>/dev/null; " else "") +
-                            "printf '%s' '$authToken' > /data/local/tmp/hexora-bridge.token 2>/dev/null; " +
-                            "chmod 600 /data/local/tmp/hexora-bridge.token 2>/dev/null; true", 6000)
+                            killOld +
+                            "rm -f /data/local/tmp/hexora-bridge.token 2>/dev/null; true", 6000)
                     }
                     Thread.sleep(400)
                     val logFile = File(runtimeDir, "backend.log")
@@ -1586,7 +1670,7 @@ class BridgeService : Service() {
                     val out = BridgeIO.run(ProcessBuilder("/system/bin/sh", "-c", cmd), 8000)
                     var ok = false
                     for (i in 0 until 20) {
-                        if (httpOk("http://127.0.0.1:4317/api/health?token=$authToken")) { ok = true; break }
+                        if (backendHealthy()) { ok = true; break }
                         val alivePid = runCatching { pidFile.readText().trim().toIntOrNull() }.getOrNull()
                         if (alivePid != null && alivePid > 0 && !File("/proc/$alivePid").exists()) break
                         Thread.sleep(250)
@@ -1614,24 +1698,6 @@ class BridgeService : Service() {
             backendThread = thread
             thread.start()
         }
-    }
-
-    // Le namespace de montage de l'app masque /data/user/0 des autres apps (isolation Android).
-    // On démarre le backend (root) dans le namespace global (init, PID 1) via nsenter pour que
-    // Node et ses futurs sous-processus moteur lisent directement les modèles partagés du clone
-    // MobiInfer (/data/user/0/com.mobiinfer.demo.dev/files/models) sans copie de 31 Go.
-    private fun rootExecGlobal(cmd: String, timeoutMs: Long): String {
-        val b64 = android.util.Base64.encodeToString(cmd.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
-        val budget = timeoutMs.coerceAtLeast(1L)
-        val deadline = SystemClock.elapsedRealtime() + budget
-        val out = rootExec("echo $b64 | base64 -d | nsenter -t 1 -m -- /system/bin/sh", budget)
-        if (out.contains("nsenter: inaccessible") || out.contains("nsenter: not found") || out.contains("No such file or directory") && out.contains("nsenter")) {
-            val remaining = deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0) return "Erreur su : timeout $budget ms (nsenter indisponible)"
-            Log.w(TAG, "nsenter indisponible, repli su -mm")
-            return rootExec("su -mm -c \"echo $b64 | base64 -d | /system/bin/sh\"", remaining)
-        }
-        return out
     }
 
     // ---------- root local (su) ----------

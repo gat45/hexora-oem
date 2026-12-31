@@ -167,7 +167,11 @@ class MainActivity : Activity() {
             try { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1002) } catch (_: Exception) {}
         }
 
-        val startBase = normalize(intent?.getStringExtra("url") ?: prefs.getString("url", "http://127.0.0.1:4317") ?: "http://127.0.0.1:4317")
+        val defaultBase = "http://127.0.0.1:4317"
+        // A01 : ne jamais faire confiance a l'extra URL d'une activite exportee.
+        val intentBase = intent?.getStringExtra("url")?.let { normalize(it) }?.takeIf { isAllowedBackend(it) }
+        val savedBase = prefs.getString("url", null)?.let { normalize(it) }?.takeIf { isAllowedBackend(it) }
+        val startBase = intentBase ?: savedBase ?: defaultBase
         val startUrl = withLocalToken(startBase)
         lastUrl = startUrl
         try {
@@ -204,10 +208,23 @@ class MainActivity : Activity() {
         } catch (_: Exception) { false }
     }
 
-    /** Ajoute le jeton d'installation au backend local (127.0.0.1:4317) uniquement. */
+    /** Vrai uniquement pour le backend local exact (http, 127.0.0.1/localhost, port 4317). */
+    private fun isLocalBackend(base: String): Boolean {
+        return try {
+            val uri = android.net.Uri.parse(base)
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host?.lowercase()
+            scheme == "http" && uri.userInfo == null &&
+                (host == "127.0.0.1" || host == "localhost") &&
+                uri.port == 4317 &&
+                (uri.path.isNullOrEmpty() || uri.path == "/") &&
+                uri.query.isNullOrEmpty() && uri.fragment.isNullOrEmpty()
+        } catch (_: Exception) { false }
+    }
+
+    /** Ajoute le jeton d'installation au backend local exact uniquement. */
     private fun withLocalToken(base: String): String {
-        val local = base.startsWith("http://127.0.0.1:4317") || base.startsWith("http://localhost:4317")
-        if (!local) return base
+        if (!isLocalBackend(base)) return base
         val token = BridgeService.getOrCreateToken(this)
         // Jeton dans le fragment (#) : jamais envoyé au serveur dans l'URL HTTP ni journalisé.
         return "$base#token=$token"

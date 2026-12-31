@@ -26,6 +26,7 @@ import kotlin.concurrent.withLock
 object QwenProcessClient {
     private const val TAG = "HexoraQwenClient"
     private val lock = ReentrantLock()
+    private val startLock = Any()
     private val remoteReady = lock.newCondition()
     private var appContext: Context? = null
     private var remote: Messenger? = null
@@ -80,6 +81,7 @@ object QwenProcessClient {
                         // La liaison Android reste active : on garde bound=true et on ignore
                         // tout rappel tardif d'une ancienne connexion (F2).
                         remote = null
+                        remoteReady.signalAll()
                     }
                     failPending("service :qwen deconnecte")
                 }
@@ -187,15 +189,28 @@ object QwenProcessClient {
 
     fun ensureStarted(ctx: Context, timeoutMs: Long = 4000L): String {
         val app = ctx.applicationContext
-        var r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }, timeoutMs)
-        if (r == "restart") {
-            // Le processus :qwen se tue pour repartir sur un moteur natif neuf.
+        synchronized(startLock) {
+            var r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }, timeoutMs)
+            if (r != "restart") return r
+            // A04 : le processus :qwen se tue pour repartir sur un moteur natif neuf.
+            // Reessayer activement au lieu de supposer qu'un delai fixe suffit.
             Log.w(TAG, "redemarrage du processus :qwen demande")
             resetBinding()
-            try { Thread.sleep(900) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-            r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) }, timeoutMs)
+            val deadline = System.currentTimeMillis() + timeoutMs + 6000L
+            var delayMs = 120L
+            while (System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(delayMs) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return "erreur: attente redemarrage interrompue"
+                }
+                r = call(app, { id -> Message.obtain(null, QwenIpc.MSG_ENSURE_STARTED, id, 0) },
+                    minOf(timeoutMs, 2500L))
+                if (!r.startsWith("erreur") && r != "restart") return r
+                resetBinding()
+                delayMs = (delayMs * 2).coerceAtMost(600L)
+            }
+            return r.ifEmpty { "erreur: redemarrage :qwen delai depasse" }
         }
-        return r
     }
 
     fun status(ctx: Context, timeoutMs: Long = 8000L): String =

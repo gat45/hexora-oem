@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
@@ -44,10 +45,12 @@ class QwenProcessService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.i(tag, "service :qwen cree pid=${Process.myPid()}")
-        try {
-            QwenEngineHost.ensureStarted(applicationContext)
-        } catch (t: Throwable) {
-            Log.e(tag, "demarrage moteur: ${t.message}", t)
+        lifecycleHandler.post {
+            try {
+                QwenEngineHost.ensureStarted(applicationContext)
+            } catch (t: Throwable) {
+                Log.e(tag, "demarrage moteur: ${t.message}", t)
+            }
         }
     }
 
@@ -64,6 +67,7 @@ class QwenProcessService : Service() {
     private fun handle(msg: Message) {
         val id = msg.arg1
         var reply = ""
+        var restartAfterReply = false
         try {
             when (msg.what) {
                 QwenIpc.MSG_ENSURE_STARTED -> {
@@ -79,9 +83,7 @@ class QwenProcessService : Service() {
                             // moteur natif neuf sans toucher au backend ni a l'UI.
                             Log.w(tag, "moteur empoisonne -> redemarrage du processus :qwen")
                             reply = "restart"
-                            handler.postDelayed({
-                                Process.killProcess(Process.myPid())
-                            }, 250)
+                            restartAfterReply = true
                         }
                     } else {
                         QwenEngineHost.ensureStarted(applicationContext)
@@ -130,6 +132,14 @@ class QwenProcessService : Service() {
             } catch (t: Throwable) {
                 Log.w(tag, "reponse IPC impossible: ${t.message}")
             }
+        }
+        if (restartAfterReply) {
+            // A03 : tuer depuis le looper principal ; worker.quitSafely() dans onDestroy
+            // n'annule pas ce message (contrairement a un post sur le HandlerThread).
+            Handler(Looper.getMainLooper()).postDelayed({
+                Log.w(tag, "redemarrage :qwen : kill apres reponse")
+                Process.killProcess(Process.myPid())
+            }, 150L)
         }
     }
 }
