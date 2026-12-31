@@ -1,0 +1,540 @@
+{
+  "prompts": [
+    "Compte de 1 a 20 en francais, separes par des virgules.",
+    "Explique le cycle de l'eau en cinq phrases d\u00e9taill\u00e9es.",
+    "\u00c9cris une fonction Python de tri par insertion et explique son co\u00fbt.",
+    "Raconte en cent mots une exp\u00e9dition au p\u00f4le Sud.",
+    "Compare en d\u00e9tail une \u00e9toile et une plan\u00e8te.",
+    "D\u00e9cris les \u00e9tapes de fabrication du pain au levain.",
+    "Donne vingt villes europ\u00e9ennes avec leur pays.",
+    "D\u00e9montre pas \u00e0 pas pourquoi la somme des entiers de 1 \u00e0 n vaut n(n+1)/2.",
+    "Imagine un dialogue de dix r\u00e9pliques entre deux astronautes.",
+    "D\u00e9cris en anglais les quatre saisons en cent mots."
+  ],
+  "results": [
+    {
+      "prompt": 0,
+      "tokens": [
+        271,
+        354,
+        11,
+        24739,
+        11,
+        53367,
+        11,
+        94821,
+        11,
+        178687,
+        11,
+        4590,
+        11,
+        33190,
+        11,
+        206991,
+        11,
+        183044,
+        11,
+        184853,
+        11,
+        53934,
+        11,
+        23800,
+        2891,
+        11,
+        4118,
+        537,
+        11,
+        893,
+        824,
+        2891
+      ],
+      "predicted_ms": 2143.502,
+      "tps": 14.929,
+      "route_bytes": 325992,
+      "log_bytes": 71459,
+      "persistent": false,
+      "profile": "c6",
+      "env": [
+        "LLAMA_MOE_GLOBAL_POOL=0",
+        "LLAMA_MOE_CHUNK_POOL_SHARE_SLOTS=0",
+        "LLAMA_MOE_GLOBAL_SPARE_SLOTS=0",
+        "LLAMA_MOE_MATMUL_SPLIT=0",
+        "LLAMA_MOE_DSP_SLOT_MAP_STAGE2=0",
+        "LLAMA_MOE_DECODE_SPLIT_OVERLAP=0",
+        "LLAMA_MOE_PREFILL_DEC_RAM_HIT=0",
+        "HEXORA_ALLOC_FNV=off",
+        "HEXORA_WARM_PROFILE=1",
+        "LLAMA_MOE_CHUNK_TRACE=1",
+        "HEXORA_ROUTE_TRACE=/data/user/0/com.hexora.harness/files/route_cap.txt.e5053099abf947899df34960392918db",
+        "HEXORA_HX47_TRACE_FILE=/data/user/0/com.hexora.harness/files/route_cap.log.e5053099abf947899df34960392918db",
+        "HEXORA_PAGER_TRACE=/data/user/0/com.hexora.harness/files/pager_cap.log.e5053099abf947899df34960392918db",
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH=1",
+        "LLAMA_MOE_LOOKAHEAD_MOMENTUM=1",
+        "LLAMA_MOE_SHARED_PF_DEC_POOL=1",
+        "LLAMA_MOE_PREFETCH_REFRESH=1",
+        "LLAMA_MOE_EXPERT_READY=1",
+        "LLAMA_MOE_EXPERT_IO_BUDGET=0",
+        "LLAMA_MOE_PREFETCH_H1_FRONT=0",
+        "LLAMA_MOE_LOOKAHEAD_HORIZON=2",
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=8",
+        "LLAMA_MOE_PREFETCH_READ=8",
+        "LLAMA_MOE_PREFILL_PROTECT_DECODE=1"
+      ],
+      "cache_slots": 132,
+      "runtime_json": "{\"cache_slots\":132,\"prefetch\":8,\"refresh\":1,\"ready\":1,\"shared_pf_dec_pool\":true,\"prefill_dec_ram_hit\":false}",
+      "native_verify": null,
+      "validated_tps": 14.462314474164241,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 1337.828,
+        "prompt_per_token_ms": 66.8914,
+        "prompt_per_second": 14.949604881942971,
+        "predicted_n": 32,
+        "predicted_ms": 2143.502,
+        "predicted_per_token_ms": 66.9844375,
+        "predicted_per_second": 14.92884074752438,
+        "draft_n": 25,
+        "draft_n_accepted": 16,
+        "draft_steps": 14,
+        "draft_verify_rows": 25,
+        "draft_rollback_rows": 5,
+        "draft_zero_steps": 3,
+        "draft_partial_steps": 2,
+        "draft_full_steps": 9,
+        "draft_verify_rows_max": 6,
+        "draft_step_ms_avg": 146.39399999999998
+      },
+      "model": "qwen4-les-hexagon.gguf",
+      "layers": [
+        {
+          "unique": 228,
+          "miss": 11,
+          "bytes": 19464192,
+          "wall_ns": 12976405,
+          "pread_ns": 44644011
+        },
+        {
+          "unique": 209,
+          "miss": 12,
+          "bytes": 21233664,
+          "wall_ns": 14228802,
+          "pread_ns": 48120626
+        },
+        {
+          "unique": 220,
+          "miss": 17,
+          "bytes": 28311552,
+          "wall_ns": 19302863,
+          "pread_ns": 62654167
+        },
+        {
+          "unique": 221,
+          "miss": 17,
+          "bytes": 30081024,
+          "wall_ns": 16636043,
+          "pread_ns": 76664950
+        },
+        {
+          "unique": 247,
+          "miss": 33,
+          "bytes": 56623104,
+          "wall_ns": 32318022,
+          "pread_ns": 156162502
+        },
+        {
+          "unique": 218,
+          "miss": 26,
+          "bytes": 46006272,
+          "wall_ns": 25426666,
+          "pread_ns": 130836038
+        },
+        {
+          "unique": 189,
+          "miss": 15,
+          "bytes": 26542080,
+          "wall_ns": 16163856,
+          "pread_ns": 67663025
+        },
+        {
+          "unique": 170,
+          "miss": 8,
+          "bytes": 14155776,
+          "wall_ns": 9929531,
+          "pread_ns": 25067554
+        },
+        {
+          "unique": 193,
+          "miss": 16,
+          "bytes": 28311552,
+          "wall_ns": 17385314,
+          "pread_ns": 68386930
+        },
+        {
+          "unique": 205,
+          "miss": 17,
+          "bytes": 30081024,
+          "wall_ns": 21305729,
+          "pread_ns": 94852236
+        },
+        {
+          "unique": 188,
+          "miss": 14,
+          "bytes": 24772608,
+          "wall_ns": 17577394,
+          "pread_ns": 67404741
+        },
+        {
+          "unique": 196,
+          "miss": 15,
+          "bytes": 26542080,
+          "wall_ns": 18062083,
+          "pread_ns": 66351094
+        },
+        {
+          "unique": 212,
+          "miss": 17,
+          "bytes": 30081024,
+          "wall_ns": 20469999,
+          "pread_ns": 89851667
+        },
+        {
+          "unique": 240,
+          "miss": 31,
+          "bytes": 54853632,
+          "wall_ns": 32489740,
+          "pread_ns": 183238742
+        },
+        {
+          "unique": 240,
+          "miss": 22,
+          "bytes": 38928384,
+          "wall_ns": 22136874,
+          "pread_ns": 115733385
+        },
+        {
+          "unique": 195,
+          "miss": 15,
+          "bytes": 26542080,
+          "wall_ns": 16854583,
+          "pread_ns": 67584954
+        },
+        {
+          "unique": 225,
+          "miss": 19,
+          "bytes": 33619968,
+          "wall_ns": 18874950,
+          "pread_ns": 85162704
+        },
+        {
+          "unique": 233,
+          "miss": 28,
+          "bytes": 49545216,
+          "wall_ns": 27444166,
+          "pread_ns": 138349277
+        },
+        {
+          "unique": 229,
+          "miss": 24,
+          "bytes": 42467328,
+          "wall_ns": 24421615,
+          "pread_ns": 132633856
+        },
+        {
+          "unique": 175,
+          "miss": 8,
+          "bytes": 14155776,
+          "wall_ns": 10618696,
+          "pread_ns": 35562550
+        },
+        {
+          "unique": 182,
+          "miss": 15,
+          "bytes": 26542080,
+          "wall_ns": 22276875,
+          "pread_ns": 83010414
+        },
+        {
+          "unique": 184,
+          "miss": 16,
+          "bytes": 28311552,
+          "wall_ns": 19311042,
+          "pread_ns": 70582863
+        },
+        {
+          "unique": 219,
+          "miss": 24,
+          "bytes": 42467328,
+          "wall_ns": 31968592,
+          "pread_ns": 152190989
+        },
+        {
+          "unique": 219,
+          "miss": 16,
+          "bytes": 28311552,
+          "wall_ns": 17106873,
+          "pread_ns": 71729895
+        },
+        {
+          "unique": 173,
+          "miss": 10,
+          "bytes": 17694720,
+          "wall_ns": 9909532,
+          "pread_ns": 43066199
+        },
+        {
+          "unique": 188,
+          "miss": 11,
+          "bytes": 19464192,
+          "wall_ns": 11774217,
+          "pread_ns": 49371873
+        },
+        {
+          "unique": 209,
+          "miss": 12,
+          "bytes": 21233664,
+          "wall_ns": 13098177,
+          "pread_ns": 51239532
+        },
+        {
+          "unique": 164,
+          "miss": 9,
+          "bytes": 15925248,
+          "wall_ns": 9389789,
+          "pread_ns": 32952028
+        },
+        {
+          "unique": 193,
+          "miss": 20,
+          "bytes": 35389440,
+          "wall_ns": 26843543,
+          "pread_ns": 114760729
+        },
+        {
+          "unique": 183,
+          "miss": 12,
+          "bytes": 21233664,
+          "wall_ns": 12795362,
+          "pread_ns": 58607603
+        },
+        {
+          "unique": 208,
+          "miss": 21,
+          "bytes": 37158912,
+          "wall_ns": 24167968,
+          "pread_ns": 125159583
+        },
+        {
+          "unique": 191,
+          "miss": 16,
+          "bytes": 28311552,
+          "wall_ns": 15955782,
+          "pread_ns": 79026297
+        },
+        {
+          "unique": 160,
+          "miss": 2,
+          "bytes": 3538944,
+          "wall_ns": 2091042,
+          "pread_ns": 4940781
+        },
+        {
+          "unique": 186,
+          "miss": 20,
+          "bytes": 35389440,
+          "wall_ns": 21982811,
+          "pread_ns": 99700778
+        },
+        {
+          "unique": 169,
+          "miss": 12,
+          "bytes": 21233664,
+          "wall_ns": 16036825,
+          "pread_ns": 51549007
+        },
+        {
+          "unique": 176,
+          "miss": 17,
+          "bytes": 30081024,
+          "wall_ns": 19444425,
+          "pread_ns": 77772394
+        },
+        {
+          "unique": 173,
+          "miss": 13,
+          "bytes": 23003136,
+          "wall_ns": 15795154,
+          "pread_ns": 56855106
+        },
+        {
+          "unique": 150,
+          "miss": 9,
+          "bytes": 15925248,
+          "wall_ns": 9746094,
+          "pread_ns": 40342550
+        },
+        {
+          "unique": 206,
+          "miss": 18,
+          "bytes": 31850496,
+          "wall_ns": 18461196,
+          "pread_ns": 79567606
+        },
+        {
+          "unique": 190,
+          "miss": 54,
+          "bytes": 84934656,
+          "wall_ns": 51038439,
+          "pread_ns": 263362352
+        }
+      ],
+      "events": 602,
+      "isolated_l39_events": 2,
+      "isolated_l39_misses": 15,
+      "chunks_per_pass": [
+        97.9,
+        97.9,
+        97.9,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7,
+        95.7
+      ],
+      "budgets": [
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        97,
+        94,
+        94,
+        94,
+        94,
+        94,
+        94,
+        94,
+        94,
+        94,
+        94,
+        89,
+        89,
+        89,
+        89
+      ],
+      "target_85_86": false,
+      "pid": "26196",
+      "observed": "11111",
+      "protection": {
+        "observed_layers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38
+        ],
+        "eligible_layers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38
+        ],
+        "eligible_with_delta": []
+      }
+    }
+  ]
+}
