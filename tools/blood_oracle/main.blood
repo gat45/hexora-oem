@@ -1,0 +1,162 @@
+namespace oracle
+
+// A window record carries raw router IDs, four 256-bit masks, and counters.
+// The 32-bit limbs are least-significant first. S is post-operation, not lookup.
+fn bit(v: Vec<i64>, base: u64, e: u64) -> bool {
+    let x = v[base + e / 32]
+    for _ in 0..(e % 32) { x /= 2 }
+    x % 2 == 1
+}
+
+fn window(v: Vec<i64>) -> bool {
+    if v.len() < 55 || v[1] < 0 || v[1] >= 40 || v[2] <= 0 ||
+        v[2] != v[3] || v[3] != v[4] || v[4] != v[5] ||
+        v[6] != 8 || v[7] != 8 || v[8] != 1 || v[9] != 1 ||
+        v[15] < 0 || v[15] > v[14] || v[15] % 40 != 0 ||
+        v[16] > v[15] || v.len() != 49 + v[2].to_u64() * 8 { return false }
+    let seen = Vec.filled<i64>(256, -1)
+    for i in 49..v.len() {
+        if v[i] < 0 || v[i] > 255 { return false }
+        let e = v[i].to_u64()
+        let row = ((i - 49) / 8).to_i64()
+        if seen[e] == row { return false }
+        seen[e] = row
+    }
+    let hits: i64 = 0
+    let misses: i64 = 0
+    let post: i64 = 0
+    for e in 0..256 {
+        let wanted = seen[e] >= 0
+        let hit = wanted && bit(v, 17, e)
+        let miss = wanted && !hit
+        if hit != bit(v, 25, e) || miss != bit(v, 33, e) { return false }
+        if hit { hits += 1 }
+        if miss { misses += 1 }
+        if bit(v, 41, e) { post += 1 }
+    }
+    post == v[16] && hits == v[11] && misses == v[12] &&
+        hits + misses == v[10] && misses == v[13]
+}
+
+// In the server, zero matches do not increment rollback_rows. A replay
+// can reduce credited matches. Bound partial rollbacks by the largest
+// widths and charge at least the smallest widths for zero-match steps.
+fn draft(v: Vec<i64>) -> bool {
+    if v.len() < 14 || v[7] > 64 || v[5] > 512 || v[1] <= 0 || v[1] != v[2] || v[1] != v[3] ||
+        v[4] != v[5] || v[6] > v[1] || v[7] != v[8]+v[9]+v[10] ||
+        v[7].to_u64()+13 != v.len() || v[11] < v[9] { return false }
+    let total: i64 = 0
+    let zero: i64 = 0
+    let capacity: i64 = 0
+    for i in 13..v.len() {
+        if v[i] < 1 || (i > 13 && v[i] < v[i-1]) { return false }
+        total += v[i]
+        if i - 13 < v[8].to_u64() { zero += v[i] }
+        if v.len() - i <= v[9].to_u64() {
+            if v[i] < 2 { return false }
+            capacity += v[i] - 1
+        }
+    }
+    total == v[5] && v[v.len()-1] == v[12] && v[11] <= capacity &&
+        v[6] + zero + v[11] <= total
+}
+
+// Existence of an assignment without replay credit loss. For each number
+// of zero steps, their total width and number of partial steps, keep the
+// largest achievable partial rollback capacity. Full steps cost nothing.
+// Iterate backwards so a VERIFY step cannot be assigned twice.
+fn exact(v: Vec<i64>) -> bool {
+    let z = v[8].to_u64()
+    let p = v[9].to_u64()
+    let target = (v[5]-v[6]-v[11]).to_u64()
+    let stride = p+1
+    let block = (target+1)*stride
+    let best = Vec.filled<i64>((z+1)*block, -1)
+    best[0] = 0
+    for i in 13..v.len() {
+        let w = v[i].to_u64()
+        let j = best.len()
+        while j > 0 {
+            j -= 1
+            let old = best[j]
+            if old < 0 { continue }
+            if j / block < z && (j % block) / stride + w <= target {
+                let k = j+block+w*stride
+                if best[k] < old { best[k] = old }
+            }
+            if j % stride < p && w > 1 {
+                let score = old+v[i]-1
+                if best[j+1] < score { best[j+1] = score }
+            }
+        }
+    }
+    best[best.len()-1] >= v[11]
+}
+
+fn check(v: Vec<i64>) -> bool {
+    if v.is_empty() { return false }
+    match v[0] {
+        1 => window(v),
+        2 => draft(v),
+        // layer, chunk, delta, previous binding, previous count, new count, budget
+        3 => v.len() == 8 && v[1] < 40 && v[2] < 4 && v[7] > 0 &&
+            ((v[3] == 1 && v[4] != 1) || (v[3] == -1 && v[4] != 0)) &&
+            (v[5] == -1 || v[5]+v[3] == v[6]) && v[6] <= 160,
+        // expected protection, actual, layer, eligible, hits, free, delta, replace
+        4 => v.len() == 9 && v[1] == v[2] && v[3] < 40 &&
+            v[5]+v[6]+v[7] <= 256 && v[8] == (1-v[2])*v[4],
+        5 => v.len() == 5 && v[1] < 40 && v[2] < 4 && v[3] <= 40 && v[4] > 0,
+        _ => false,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let b = std.sys.Stdio.read_all_bytes(67108864)?
+    let data = b.view_of()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < data.len() {
+        let v = Vec.new<i64>()
+        while at < data.len() {
+            v.push(std.bytes.parse_i64(data, 10, mut at)?)
+            let end = data[at] == 10
+            at += 1
+            if end { break }
+        }
+        n += 1
+        if !check(v) {
+            std.sys.Stdio.write_out("FAIL $n\n")?
+        } else if v[0] == 2 && !exact(v) {
+            std.sys.Stdio.write_out("REVIEW $n\n")?
+        }
+    }
+    std.sys.Stdio.write_out("DONE $n\n")?
+}
+
+test "DFlash zero steps have separate accounting" {
+    // P0, 25 verify rows in 14 steps. Three zero, two partial, nine full.
+    let v: Vec<i64> = [2,32,32,32,25,25,16,14,3,2,9,5,6,1,1,1,1,1,1,1,1,1,2,2,3,3,6]
+    assert check(v)
+    assert exact(v)
+    v[11] = 9
+    assert !check(v)
+}
+
+test "C6 blocks replacement, C5 retains eligibility" {
+    assert check([4,1,1,39,1,7,2,8,0])
+    assert !check([4,1,1,39,1,7,2,8,1])
+    assert !check([4,1,0,39,1,7,2,8,1])
+    assert check([4,0,0,39,1,7,2,8,1])
+}
+
+test "duplicate free and broken resident count" {
+    assert check([3,14,2,-1,1,86,85,86])
+    assert !check([3,14,2,-1,0,86,85,86])
+    assert !check([3,14,2,-1,1,86,86,86])
+}
+
+test "replay evidence required when accepted credit is smaller" {
+    let v: Vec<i64> = [2,3,3,3,2,2,1,1,0,0,1,0,2,2]
+    assert check(v)
+    assert !exact(v)
+}
