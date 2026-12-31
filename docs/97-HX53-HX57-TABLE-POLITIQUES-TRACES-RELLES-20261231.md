@@ -169,7 +169,45 @@ bout en bout revendiqué.
   PR #7 précise exige une capture des entrées routeur/logits par couche, gate
   matériel (`PENDING_HARDWARE`) et un build autorisé sur CPH2747.
 
-## 7. Suite
+## 7. Généralisation réelle sur 10 prompts (captures `routes_pager_persistent`)
+
+Les captures réelles `hexora-cold-c6/artifacts/cache_oracle_20261230/
+routes_pager_persistent` contiennent `p0..p9` (10 prompts, RT2 + L + S) avec
+`routes_persistent` en complément. Les scripts ont été étendus pour lire
+`p0..p9`.
+
+### Table de politiques
+
+- **3 360 états** (960 P4 + 2 400 multi-prompts), **40 couches**, **10 prompts**
+  (`p0`..`p9`), **0 erreur**, **14 partitions**.
+- Appareils agrégés : HTP 21 411, GPU 4 742, CPU 727.
+- Les captures multi-prompts sont séquentielles et persistantes (cache partagé
+  entre prompts), pas dix caches froids indépendants ; fréquences et facteurs
+  GPU/CPU restent les valeurs modélisées (non tracées).
+
+### Prédicteur transitions PR #13 : échec en généralisation
+
+| Évaluation | Couches | Froids réels | Hints | Utiles | Gaspillés | Précision | Rappel froid |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Même prompt (P4, dernière capture tenue à l'écart) | 234 | 214 | 376 | 175 | 201 | **46,54 %** | **81,78 %** |
+| Inter-prompts : entraîné sur P4, testé sur `p0..p3,p5..p9` | 2 106 | 2 336 | 3 301 | 148 | 3 153 | **4,48 %** | **6,34 %** |
+
+Par prompt inter-prompts (précision / rappel froid) : `p0` 1,9 %/5,5 % ;
+`p1` 9,7 %/16,3 % ; `p2` 3,7 %/5,9 % ; `p3` 4,4 %/5,3 % ; `p5` 5,0 %/1,8 % ;
+`p6` 4,4 %/5,6 % ; `p7` 1,8 %/2,2 % ; `p8` 4,5 %/6,2 % ; `p9` 5,0 %/8,0 %.
+
+Test leave-one-prompt-out (entraînement sur les 9 autres prompts) :
+`p4` 9,19 %/20,09 % ; `p0` 2,35 %/7,59 % ; `p1` 10,04 %/17,80 %
+(rappel = rappel sur experts froids).
+
+**Conclusion** : le prédicteur de transitions (co-occurrence top-8 entre
+couches) ne généralise pas hors du prompt appris : ~1,5 hint gaspillé par
+couche en inter-prompts, précision 4,5 %. Il est rejeté comme mécanisme
+général ; la piste PR #7 (projection routeur) reste non testable hors ligne
+faute d'états cachés/poids routeur, et les gates logits/intervalles restent
+matériels.
+
+## 8. Suite
 
 1. Rejouer la table sur un prompt différent (ex. Blood/hx54 autre échantillon)
    avant toute conclusion de généralisation.
