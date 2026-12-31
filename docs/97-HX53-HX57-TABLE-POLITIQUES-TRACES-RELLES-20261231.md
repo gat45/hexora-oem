@@ -123,7 +123,53 @@ python -B -X utf8 tools\hx57\residual_trace_eval.py
 python -B -X utf8 -m unittest discover -s tools\hx57   # 34/34 OK
 ```
 
-## 5. Suite
+## 5. Correction de la clé native HX57 (suite revue Red Team)
+
+Le prototype `1d582f5` tronquait les temps en ms (`int()`), fixait la couche à
+0 et omettait fréquences/files/historique. Corrigé sur la branche
+`codex/hx57-real-policy-20261231` :
+
+- clé en virgule fixe : ms → ns (`1e6`), MHz → kHz (`1e3`), GB/s → `1e6`,
+  ratios (`busy`, hystérésis) → `1e9` ;
+- clé complète : couche, phase, disponibilité, fréquences et références
+  CPU/GPU/HTP, files et synchronisations (3 appareils), UFS, DDR, mémoire,
+  géométrie de cache, état précédent (`prev[8]`, dwell, force) et hystérésis ;
+- hystérésis Python reproduite dans le repli natif (table indexée par l'état
+  incluant l'historique) ;
+- contre-exemple permanent : file GPU 0,01 vs 0,99 ms → clés distinctes,
+  partitions **4/4** vs **8/0** ; hystérésis : dwell 0 conserve 8/0, dwell 2
+  et force basculent en 4/4 ;
+- vecteurs avec `busy` non nuls, temps fractionnaires, couches variées ;
+  exceptions du générateur comptées (`skipped=6`), pas ignorées ;
+- microbenchmark du repli valide même avec `hits=0` (`bench_ops` compté) ;
+- lanceur de tests avec compilateur local (`g++`/`clang++`/`CXX`), plus de
+  dépendance WSL.
+
+Résultat local : **64/64 hits, 0 miss, 0 échec** avec table, **64/64 exacts**
+en repli ; microbenchmark synthétique **~4,4 µs** par opération avec table et
+**~39,9 µs** par repli complet (`bench_ops=128000` / `1280`). Limite : le
+prototype reste sans état interne et refuse les états `MoeReplay` ; aucun gain
+bout en bout revendiqué.
+
+## 6. Généralisation sur un autre prompt et PR #7 : état honnête
+
+- **Autre prompt** : les 243 fichiers `p4.json` présents sous `I:\hexora`
+  correspondent tous au même prompt (« Compare en détail une étoile et une
+  planète. »). Les deux signatures de routes observées ne sont que des
+  variantes d'époque/capture du même prompt. Aucune capture réelle d'un prompt
+  différent n'existe aujourd'hui : le rappel 83,3 % reste une mesure
+  intra-prompt et ne peut pas être extrapolé. Il faut une capture fraîche sur
+  un prompt neuf pour généraliser.
+- **Projection routeur PR #7** : elle projette le routeur F32 de la couche
+  suivante sur l'entrée MoE courante puis applique `0.5*(réel-prédit)`. Les
+  traces `p4.txt` ne contiennent ni états cachés, ni poids de routeur, ni
+  scores bruts par couche : seuls les top-8 sont consignés. La projection
+  fidèle est donc impossible hors ligne ; la co-occurrence inter-couches
+  testée est un proxy de transitions (PR #13), pas PR #7. Une comparaison
+  PR #7 précise exige une capture des entrées routeur/logits par couche, gate
+  matériel (`PENDING_HARDWARE`) et un build autorisé sur CPH2747.
+
+## 7. Suite
 
 1. Rejouer la table sur un prompt différent (ex. Blood/hx54 autre échantillon)
    avant toute conclusion de généralisation.
