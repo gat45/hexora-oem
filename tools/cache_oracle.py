@@ -950,6 +950,9 @@ def cmd_capture(args):
                 stop(); time.sleep(1.0)
                 for rel in (route_rel, log_rel, pager_rel):
                     app('rm -f ' + rel)
+                if case:
+                    start_time = run(['shell', 'date', '+%s.%3N']).decode().strip()
+                    require(re.fullmatch(r'\d+\.\d{3}', start_time), 'bad device clock')
                 run(['shell', 'am', 'start', '-n', PKG + '/.MainActivity'])
                 wait_ready()
                 pr = pl = pg = 0
