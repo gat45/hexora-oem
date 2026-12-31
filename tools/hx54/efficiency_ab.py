@@ -31,7 +31,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--adb", default=r"C:\Program Files\platform-tools\adb.exe")
     ap.add_argument("--serial", default="3B15BK0067A00000")
-    ap.add_argument("--token-file", default=r"E:\temp\opencode\token.txt")
+    ap.add_argument("--token-file", default=str(Path(__file__).resolve().parents[2] / ".tmp" / "token.txt"))
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--n-predict", type=int, default=64)
     ap.add_argument("--reps", type=int, default=2)

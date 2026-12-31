@@ -14,7 +14,7 @@ import urllib.request
 
 ADB = r"C:\Program Files\platform-tools\adb.exe"
 SERIAL = "3B15BK0067A00000"
-TOK = open(r"E:\temp\opencode\token.txt").read().strip()
+TOK = open(str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "token.txt")).read().strip()
 H = {"X-Hexora-Token": TOK, "Content-Type": "application/json"}
 BASE = "http://127.0.0.1:8790"
 
@@ -116,7 +116,7 @@ def main():
         time.sleep(1.5)
     th.join()
     out["after"] = samples()
-    path = r"E:\temp\opencode\qwen_mem_probe.json"
+    path = str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "qwen_mem_probe.json")
     json.dump(out, open(path, "w", encoding="utf-8"), indent=2)
     print("WROTE", path, "samples=", len(out["during"]), "gen=", out.get("generation"))
     print("MEM_BEFORE", out["before"]["meminfo"])

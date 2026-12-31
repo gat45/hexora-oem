@@ -17,7 +17,7 @@ import urllib.request
 
 ADB = r"C:\Program Files\platform-tools\adb.exe"
 SERIAL = "3B15BK0067A00000"
-TOKEN = open(r"E:\temp\opencode\token.txt", encoding="utf-8").read().strip()
+TOKEN = open(str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "token.txt"), encoding="utf-8").read().strip()
 BASE = "http://127.0.0.1:8790"
 PKG = "com.hexora.harness"
 ENV_PATH = "/data/user/0/com.hexora.harness/files/debug_env.properties"

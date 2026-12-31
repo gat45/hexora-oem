@@ -14,7 +14,7 @@ import urllib.request
 
 ADB = r"C:\Program Files\platform-tools\adb.exe"
 SERIAL = "3B15BK0067A00000"
-TOKEN = open(r"E:\temp\opencode\token.txt", encoding="utf-8").read().strip()
+TOKEN = open(str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "token.txt"), encoding="utf-8").read().strip()
 BASE = "http://127.0.0.1:8790"
 RUNTIME_LOG = "/data/user/0/com.hexora.harness/files/models/qwen4-35b-a3b-q40/models/runtime.log"
 H = {"X-Hexora-Token": TOKEN, "Content-Type": "application/json"}

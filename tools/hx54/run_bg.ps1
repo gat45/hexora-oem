@@ -7,10 +7,14 @@ param(
 )
 # Lance une commande Python détachée (fenêtre cachée), sans timeout de l'outil.
 # Écrit stdout/stderr dans LogPath et le code de sortie dans DonePath.
-$launcher = Join-Path $env:TEMP ("hxbg-" + [guid]::NewGuid().ToString("N") + ".cmd")
+$tmpDir = Join-Path $WorkDir ".tmp"
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+$launcher = Join-Path $tmpDir ("hxbg-" + [guid]::NewGuid().ToString("N") + ".cmd")
 $body = @"
 @echo off
 cd /d "$WorkDir"
+set TEMP=$tmpDir
+set TMP=$tmpDir
 "$Python" -B -u -X utf8 $CmdArgs > "$LogPath" 2>&1
 echo DONE exit=%ERRORLEVEL% > "$DonePath"
 "@

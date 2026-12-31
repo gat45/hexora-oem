@@ -22,7 +22,7 @@ un fichier `.done` avec le code de sortie :
 
 ```powershell
 $dir = "I:\hexora\hx54-run-" + [guid]::NewGuid().ToString("N")
-& tools\hx54\run_bg.ps1 -CmdArgs "tools\hx54\hx54.py device --adb `"C:\Program Files\platform-tools\adb.exe`" --serial 3B15BK0067A00000 --token-file E:\temp\opencode\token.txt --out `"$dir`" --repeats 6" -LogPath "$dir.jsonl" -DonePath "$dir.done"
+& tools\hx54\run_bg.ps1 -CmdArgs "tools\hx54\hx54.py device --adb `"C:\Program Files\platform-tools\adb.exe`" --serial 3B15BK0067A00000 --token-file I:\hexora\hexora-hx54\.tmp\token.txt --out `"$dir`" --repeats 6" -LogPath "$dir.jsonl" -DonePath "$dir.done"
 ```
 
 Ne pas lancer deux harnais ADB en parallèle (forwards/configs partagés).

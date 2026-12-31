@@ -19,7 +19,7 @@ import urllib.request
 ADB = r"C:\Program Files\platform-tools\adb.exe"
 SERIAL = "3B15BK0067A00000"
 APK_PKG = "com.hexora.harness"
-TOK = open(r"E:\temp\opencode\token.txt").read().strip()
+TOK = open(str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "token.txt")).read().strip()
 H = {"X-Hexora-Token": TOK, "Content-Type": "application/json"}
 BASE = "http://127.0.0.1:8790"
 RUNTIME_LOG = "/data/user/0/com.hexora.harness/files/models/qwen4-35b-a3b-q40/models/runtime.log"
@@ -131,7 +131,7 @@ def runtime_log_len():
 
 
 def main():
-    out_path = sys.argv[1] if len(sys.argv) > 1 else r"E:\temp\opencode\pmin_sweep_results.json"
+    out_path = sys.argv[1] if len(sys.argv) > 1 else str(__import__("pathlib").Path(__file__).resolve().parents[1] / ".tmp" / "pmin_sweep_results.json")
     reps = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     pmins = sys.argv[3].split(",") if len(sys.argv) > 3 else ["0.00", "0.55", "0.65", "0.75", "0.80", "0.85", "0.90", "0.95", "0.98"]
     results = []

@@ -101,3 +101,17 @@ Date : 2026-12-31. Périmètre : `tools/cache_oracle.py`,
   vs mode statique upstream #658, en alternance thermique contrôlée.
 - Vérifier que le mode `--background` est utilisé pour toute campagne > 5 min.
 - Ne pas lancer deux harnais ADB en parallèle (forwards/configs partagés).
+
+## Politique temporaires (corrig?e)
+
+- Tous les temporaires du harnais/tests/RAG restent dans le dossier projet :
+  `I:\hexora\hexora-hx54\.tmp\` (ignor? par Git), jamais dans `C:\...\Temp`
+  ni `E:	emp` central.
+- `run_bg.ps1` cr?e le lanceur dans `$WorkDir\.tmp` et pose `TEMP/TMP` vers ce
+  dossier pour le processus fils.
+- Tests Python (`test_hx54_replay`, `test_replay`, `test_cache_cold`,
+  `test_c6_native`, `test_hx51`, `test_hx52`) redirigent `tempfile.tempdir`
+  vers `.tmp` du projet.
+- Scripts outillage (`token.txt`, `qwen_mem_probe.json`, `pmin_sweep_results.json`,
+  logs) utilisent `.tmp` du projet ; les anciens fichiers temporaires cr??s
+  dans `E:	emp\opencode` ont ?t? d?plac?s dans `.tmp\legacy\`.

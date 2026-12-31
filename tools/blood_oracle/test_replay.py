@@ -2,6 +2,13 @@
 import json
 from pathlib import Path
 import tempfile
+
+_P = Path(__file__).resolve().parent
+while not (_P / ".git").exists() and _P.parent != _P:
+    _P = _P.parent
+_T = _P / ".tmp"
+_T.mkdir(exist_ok=True)
+tempfile.tempdir = str(_T)
 import unittest
 from replay import Replay
 
