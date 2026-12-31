@@ -728,13 +728,20 @@ def cmd_capture(args):
     stop()
     saved = []
     try:
-        runtime = json.dumps(dict(prefetch=2 if case and CASES[case][0]=='1' else 0,
-                                  cache_slots=132)).encode()
+        runtime_obj = dict(prefetch=2 if case and CASES[case][0]=='1' else 0,
+                           cache_slots=132)
+        if case:
+            bits = CASES[case]
+            runtime_obj.update(refresh=int(bits[3]), ready=1,
+                               shared_pf_dec_pool=bool(int(bits[2])))
+        runtime = json.dumps(runtime_obj).encode()
         props = ('\n'.join(env)+'\n').encode()
         configuration(RUNTIME, runtime)
         configuration(ENV, props)
         if case:
-            require(app('cat '+ENV) == props and app('cat '+RUNTIME) == runtime,
+            norm = lambda b: b.replace(b'\r\n', b'\n')
+            require(norm(app('cat '+ENV)) == norm(props) and
+                    norm(app('cat '+RUNTIME)) == norm(runtime),
                     'configuration readback failed')
             (out/'runtime.json').write_bytes(runtime)
         local_bridge = run(['forward', 'tcp:0', 'tcp:8790']).decode().strip()
